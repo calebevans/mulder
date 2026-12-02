@@ -1,0 +1,47 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.calebevans/mulder",
+  "title": "Mulder",
+  "description": "Local digital forensics and incident response over MCP.",
+  "version": "0.0.0",
+  "repository": {
+    "url": "https://github.com/calebevans/mulder",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/calebevans/mulder-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--mount",
+          "value": "type=bind,source={mulder_cases_dir},target=/home/mulder/.mulder/cases",
+          "isRepeated": true,
+          "variables": {
+            "mulder_cases_dir": {
+              "description": "Absolute host path to an existing writable cases directory prepared for UID/GID 1000",
+              "isRequired": true
+            }
+          }
+        },
+        {
+          "type": "named",
+          "name": "--mount",
+          "value": "type=bind,source={mulder_evidence_dir},target=/evidence,readonly,bind-recursive=disabled",
+          "isRepeated": true,
+          "variables": {
+            "mulder_evidence_dir": {
+              "description": "Absolute host path to an existing readable evidence directory",
+              "isRequired": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
