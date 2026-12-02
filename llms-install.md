@@ -6,7 +6,7 @@ standard input and output. It requires Docker with support for
 several minutes.
 
 ```sh
-docker pull ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:0c65a3e92eb8ece00144cc6824484e4c610518273f2c55d893f2e418b320e4f0
+docker pull ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:bbcc9a72703019e529aa0ce57be1e9579e7ce0112c745d2c88cca05dc9f521f7
 ```
 
 1. Ask which evidence directory to use. For a smoke test, use a new directory
@@ -32,7 +32,7 @@ docker pull ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:0c65a3e92eb8ece00144cc682
         "--network", "none",
         "--mount", "type=bind,source=/absolute/path/to/evidence,target=/evidence,readonly,bind-recursive=disabled",
         "--mount", "type=volume,source=mulder-cline-cases,target=/home/mulder/.mulder/cases",
-        "ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:0c65a3e92eb8ece00144cc6824484e4c610518273f2c55d893f2e418b320e4f0",
+        "ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:bbcc9a72703019e529aa0ce57be1e9579e7ce0112c745d2c88cca05dc9f521f7",
         "serve"
       ],
       "autoApprove": []
@@ -50,7 +50,7 @@ For a noninteractive smoke test, add `--yes` after `install` and before
 cline mcp install mulder -- docker run --rm -i --network none \
   --mount 'type=bind,source=/absolute/path/to/evidence,target=/evidence,readonly,bind-recursive=disabled' \
   --mount 'type=volume,source=mulder-cline-cases,target=/home/mulder/.mulder/cases' \
-  ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:0c65a3e92eb8ece00144cc6824484e4c610518273f2c55d893f2e418b320e4f0 serve
+  ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:bbcc9a72703019e529aa0ce57be1e9579e7ce0112c745d2c88cca05dc9f521f7 serve
 ```
 
 Docker mounts the evidence read-only and excludes nested mounts. The named
