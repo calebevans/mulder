@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from mulder.db import CaseDB
 from mulder.server import app
 
 CASE = "ewf-case"
+ZIP_ORDINAL = 100 + (ord("Z") - ord("E")) * 26**2 + 8 * 26 + 15
 
 
 @pytest.fixture
@@ -173,18 +175,73 @@ def test_existing_registry_does_not_get_new_ingestion_provenance(
     assert _recorded(db_dir) == {str(anchor): legacy_hash}
 
 
+@pytest.mark.parametrize("direct", [True, False])
 def test_confirmed_rollover_with_an_archive_extension_is_one_target(
-    db_dir: Path, tmp_path: Path
+    db_dir: Path, tmp_path: Path, direct: bool
 ) -> None:
     evidence = tmp_path / "evidence"
     anchor, continuation = _segments(evidence, "image.E01", "image.ZIP")
-    zip_ordinal = 100 + (ord("Z") - ord("E")) * 26**2 + 8 * 26 + 15
-    continuation.write_bytes(b"EVF\x09\r\n\xff\x00\x01" + zip_ordinal.to_bytes(2, "little"))
+    continuation.write_bytes(b"EVF\x09\r\n\xff\x00\x01" + ZIP_ORDINAL.to_bytes(2, "little"))
 
-    result = _scan(evidence)
+    result = _scan(continuation if direct else evidence)
     assert result["status"] == "success"
     assert result["total_items"] == 1
     (group,) = result["ewf_hash_coverage"]
     assert group["anchor"] == str(anchor)
     assert group["hashed"] == group["observed"] == 2
     assert set(_recorded(db_dir)) == {str(anchor), str(continuation)}
+
+
+@pytest.mark.parametrize("input_name", ["orphan.ZIP", "unrelated.zip", None])
+def test_orphan_rollover_is_not_an_archive(
+    db_dir: Path, tmp_path: Path, input_name: str | None
+) -> None:
+    evidence = tmp_path / "evidence"
+    orphan, ordinary = _segments(evidence, "orphan.ZIP", "unrelated.zip")
+    orphan.write_bytes(b"EVF\x09\r\n\xff\x00\x01" + ZIP_ORDINAL.to_bytes(2, "little"))
+    with zipfile.ZipFile(ordinary, "w") as archive:
+        archive.writestr("note.txt", "ordinary archive")
+    result = _scan(evidence / input_name if input_name else evidence)
+    assert result["status"] == "success"
+    expected = set() if input_name == orphan.name else {str(ordinary)}
+    assert result["total_items"] == len(expected)
+    assert set(_recorded(db_dir)) == expected
+
+
+@pytest.mark.parametrize("input_name", ["alias.E01", "alias.zip", "image.ZIP", None])
+def test_ewf_symlinks_stay_out_of_the_registry(
+    db_dir: Path, tmp_path: Path, input_name: str | None
+) -> None:
+    evidence = tmp_path / "evidence"
+    (anchor,) = _segments(evidence, "image.E01")
+    target, unrelated = _segments(tmp_path / "outside", "external.E01", "ordinary.zip")
+    (evidence / "alias.E01").symlink_to(target)
+    (evidence / "alias.zip").symlink_to(target)
+    (evidence / "image.ZIP").symlink_to(unrelated)
+
+    result = _scan(evidence / input_name if input_name else evidence)
+    assert result["status"] == "success"
+    assert result["total_items"] == (0 if input_name else 1)
+    assert set(_recorded(db_dir)) == (set() if input_name else {str(anchor)})
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_inaccessible_segment_metadata_preserves_known_hashes(
+    db_dir: Path, tmp_path: Path, direct: bool
+) -> None:
+    evidence = tmp_path / "evidence"
+    anchor, inaccessible, last = _segments(evidence, "image.E01", "image.E02", "image.E03")
+    original_stat = Path.stat
+
+    def deny_metadata(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == inaccessible and not follow_symlinks:
+            raise PermissionError("simulated denied metadata")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    with patch.object(Path, "stat", deny_metadata):
+        result = _scan(anchor if direct else evidence)
+    assert result["status"] == "success"
+    (group,) = result["ewf_hash_coverage"]
+    assert group["discovery_failures"] == [str(inaccessible)]
+    assert group["observed"] == group["hashed"] == 2
+    assert set(_recorded(db_dir)) == {str(anchor), str(last)}
