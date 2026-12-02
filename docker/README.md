@@ -46,3 +46,19 @@ docker run --rm -i --network none --cap-add SYS_ADMIN --device /dev/fuse \
 
 The full image takes `IMAGE python3 -` in place of
 `--entrypoint python3 IMAGE -`.
+
+## Dispatching an approved MCP image release
+
+After the release workflow changes are in an approved stable release tag,
+dispatch the MCP image build from that same tag. For example, replace
+`vX.Y.Z` with the published version in both arguments.
+
+```sh
+gh workflow run release.yml --repo calebevans/mulder \
+  --ref vX.Y.Z -f tag=vX.Y.Z -f publish_mcp=true
+```
+
+The tag and commit must match the workflow run's source so the signed OCI
+provenance satisfies the MCP Registry listing workflow. Publication takes a
+lock per image and rechecks the latest release and tag commit before promoting
+aliases.

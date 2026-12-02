@@ -11,7 +11,7 @@ on:
         type: string
 
       publish_mcp:
-        description: Publish the separately approved Mulder MCP image and aliases
+        description: Publish the approved MCP image. Dispatch from the same release tag.
         default: false
         type: boolean
 
@@ -76,6 +76,14 @@ jobs:
           sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           variants = [{"target": "runtime", "suffix": "", "cache": "container"}]
           if os.environ["PUBLISH_MCP"] == "true":
+              if (
+                  os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+                  or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"
+                  or os.environ["GITHUB_SHA"] != sha
+              ):
+                  raise SystemExit(
+                      f"Dispatch the MCP release from --ref {tag} at the verified commit {sha}"
+                  )
               variants = [{
                   "target": "mcp-runtime", "suffix": "-mcp", "cache": "container-mcp",
               }]
@@ -188,6 +196,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.source.outputs.variants) }}
     runs-on: ubuntu-24.04
+    # Automatic releases and manual rebuilds share the same lock per image.
+    concurrency:
+      group: oci-aliases-${{ github.repository }}${{ matrix.suffix }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -231,6 +243,8 @@ jobs:
           REVISION: ${{ needs.source.outputs.sha }}
           RELEASE_TAG: ${{ needs.source.outputs.tag }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           args=()
           while IFS= read -r tag; do
@@ -252,6 +266,27 @@ jobs:
               select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") |
               [.platform.os, .platform.architecture]] | sort ==
               [["linux", "amd64"], ["linux", "arm64"]]' "$RUNNER_TEMP/index.json"
+          fi
+          # Recheck after the native builds and after acquiring the image lock.
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,tagName)
+          jq -e --arg tag "$RELEASE_TAG" \
+            '.tagName == $tag and .isDraft == false and .isPrerelease == false' <<< "$release" >/dev/null
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+          current_sha=$(awk -v ref="$ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print peeled ? peeled : direct }
+          ' <<< "$refs")
+          if [[ "$current_sha" != "$REVISION" ]]; then
+            echo "Release tag $RELEASE_TAG moved from $REVISION to $current_sha" >&2
+            exit 1
+          fi
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [[ "$latest" != "$RELEASE_TAG" ]]; then
+            echo "Release $RELEASE_TAG is no longer the latest eligible release ($latest)" >&2
+            exit 1
           fi
           docker buildx imagetools create "${args[@]}" "${digests[@]}" \
             --metadata-file "$RUNNER_TEMP/manifest.json"
