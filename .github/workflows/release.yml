@@ -10,6 +10,11 @@ on:
         required: true
         type: string
 
+      publish_mcp:
+        description: Publish the approved MCP image. Dispatch from the same release tag.
+        default: false
+        type: boolean
+
 permissions:
   contents: read
 
@@ -20,6 +25,8 @@ jobs:
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       sha: ${{ steps.verify.outputs.sha }}
+      builds: ${{ steps.verify.outputs.builds }}
+      variants: ${{ steps.verify.outputs.variants }}
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v7
@@ -32,6 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          PUBLISH_MCP: ${{ inputs.publish_mcp || false }}
         run: |
           python3 - <<'PY'
           import ast
@@ -66,22 +74,37 @@ jobs:
           if tag != f"v{version}":
               raise SystemExit(f"Tag {tag} does not match package version {version}")
           sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          variants = [{"target": "runtime", "suffix": "", "cache": "container"}]
+          if os.environ["PUBLISH_MCP"] == "true":
+              if (
+                  os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+                  or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"
+                  or os.environ["GITHUB_SHA"] != sha
+              ):
+                  raise SystemExit(
+                      f"Dispatch the MCP release from --ref {tag} at the verified commit {sha}"
+                  )
+              variants = [{
+                  "target": "mcp-runtime", "suffix": "-mcp", "cache": "container-mcp",
+              }]
+          builds = [
+              {**variant, "arch": arch, "runner": runner}
+              for variant in variants
+              for arch, runner in (("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm"))
+          ]
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"tag={tag}\nsha={sha}\n")
+              output.write(f"builds={json.dumps({'include': builds})}\n")
+              output.write(f"variants={json.dumps({'include': variants})}\n")
           PY
 
   build:
-    name: Build release image (${{ matrix.arch }})
+    name: Build release image (${{ matrix.target }}, ${{ matrix.arch }})
     needs: source
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+      matrix: ${{ fromJSON(needs.source.outputs.builds) }}
     permissions:
       contents: read
       packages: write
@@ -109,37 +132,74 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/${{ github.repository }}${{ matrix.suffix }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.source.outputs.tag }}
             org.opencontainers.image.revision=${{ needs.source.outputs.sha }}
           cache-from: |
             type=gha,scope=container-${{ matrix.arch }}
+            type=gha,scope=container-mcp-${{ matrix.arch }}
             type=gha,scope=buildkit
-          cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache }}-${{ matrix.arch }}
+
+      - name: Verify published-by-digest MCP candidate
+        if: matrix.target == 'mcp-runtime'
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+          REVISION: ${{ needs.source.outputs.sha }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes skopeo
+          printf '%s' "$GHCR_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          skopeo copy --all --preserve-digests "docker://$IMAGE@$DIGEST" "oci:$RUNNER_TEMP/oci"
+          python3 scripts/container-oci.py "$RUNNER_TEMP/oci" --lean \
+            --arch "$ARCH" --revision "$REVISION" --version "$RELEASE_TAG"
+          rm -r "$RUNNER_TEMP/oci"
+          docker pull "$IMAGE@$DIGEST"
+          docker run --rm -i --pull=never --network none --entrypoint python3 "$IMAGE@$DIGEST" \
+            - < scripts/container-smoke.py
+          python3 scripts/container-protocol.py --lean-only "$IMAGE@$DIGEST"
 
       - name: Export image digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          REVISION: ${{ needs.source.outputs.sha }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
         run: |
           mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+          jq -n --arg digest "$DIGEST" --arg arch "$ARCH" --arg target "$TARGET" \
+            --arg revision "$REVISION" --arg version "$RELEASE_TAG" \
+            '{digest:$digest, arch:$arch, target:$target, revision:$revision, version:$version}' \
+            > "$RUNNER_TEMP/digests/$ARCH.json"
 
       - name: Upload image digest
         uses: actions/upload-artifact@v7
         with:
-          name: image-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
+          name: image-digest-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*.json
           retention-days: 1
           if-no-files-found: error
 
   publish:
-    name: Publish multi-platform image
+    name: Publish multi-platform image (${{ matrix.target }})
     needs: [source, build]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.source.outputs.variants) }}
     runs-on: ubuntu-24.04
+    # Automatic releases and manual rebuilds share the same queue per image.
+    concurrency:
+      group: oci-aliases-${{ github.repository }}${{ matrix.suffix }}
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -150,7 +210,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
-          pattern: image-digest-*
+          pattern: image-digest-${{ matrix.target }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -167,7 +227,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           tags: |
             type=semver,pattern={{version}},value=${{ needs.source.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.source.outputs.tag }}
@@ -178,19 +238,56 @@ jobs:
         id: manifest
         working-directory: ${{ runner.temp }}/digests
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+          TARGET: ${{ matrix.target }}
+          REVISION: ${{ needs.source.outputs.sha }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           args=()
           while IFS= read -r tag; do
             args+=(--tag "$tag")
           done <<< "$TAGS"
           digests=()
-          for digest in *; do
-            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-            digests+=("$IMAGE@sha256:$digest")
+          test "$(find . -maxdepth 1 -name '*.json' | wc -l)" -eq 2
+          for arch in amd64 arm64; do
+            digest=$(jq -er --arg arch "$arch" --arg target "$TARGET" \
+              --arg revision "$REVISION" --arg version "$RELEASE_TAG" \
+              'select(.arch == $arch and .target == $target and
+                .revision == $revision and .version == $version) | .digest' "$arch.json")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            digests+=("$IMAGE@$digest")
           done
-          test "${#digests[@]}" -eq 2
+          if [[ "$TARGET" == mcp-runtime ]]; then
+            docker buildx imagetools create --dry-run "${digests[@]}" > "$RUNNER_TEMP/index.json"
+            jq -e '[.manifests[] |
+              select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") |
+              [.platform.os, .platform.architecture]] | sort ==
+              [["linux", "amd64"], ["linux", "arm64"]]' "$RUNNER_TEMP/index.json"
+          fi
+          # Recheck after the native builds and after acquiring the image lock.
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,tagName)
+          jq -e --arg tag "$RELEASE_TAG" \
+            '.tagName == $tag and .isDraft == false and .isPrerelease == false' <<< "$release" >/dev/null
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+          current_sha=$(awk -v ref="$ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print peeled ? peeled : direct }
+          ' <<< "$refs")
+          if [[ "$current_sha" != "$REVISION" ]]; then
+            echo "Release tag $RELEASE_TAG moved from $REVISION to $current_sha" >&2
+            exit 1
+          fi
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [[ "$latest" != "$RELEASE_TAG" ]]; then
+            echo "Release $RELEASE_TAG is no longer the latest eligible release ($latest)" >&2
+            exit 1
+          fi
           docker buildx imagetools create "${args[@]}" "${digests[@]}" \
             --metadata-file "$RUNNER_TEMP/manifest.json"
           digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/manifest.json")
@@ -200,6 +297,6 @@ jobs:
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@v4
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true

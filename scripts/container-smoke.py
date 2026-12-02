@@ -10,10 +10,12 @@ representative extraction paths, not forensic accuracy across every parser.
 """
 
 import importlib
+import importlib.util
 import json
 import os
 import plistlib
 import shlex
+import shutil
 import socket
 import sqlite3
 import struct
@@ -21,6 +23,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 
@@ -264,20 +267,90 @@ def m365_smoke(work: Path) -> None:
     print("PASS Microsoft 365 Sigma rules through Zircolite", flush=True)
 
 
+def signature_smoke(work: Path) -> None:
+    marker = work / "marker.txt"
+    marker.write_bytes(b"mulder_synthetic_signature")
+    rule = work / "smoke.yara"
+    rule.write_text('rule smoke { strings: $a = "mulder_synthetic_signature" condition: $a }')
+    assert run("yara", rule, marker).split()[0] == "smoke"
+
+    database = work / "smoke.ndb"
+    database.write_text(f"MulderSmoke:0:*:{marker.read_bytes().hex()}\n")
+    scan = subprocess.run(
+        ["clamscan", "--database", database, marker], capture_output=True, text=True, timeout=60
+    )
+    assert scan.returncode == 1 and "MulderSmoke.UNOFFICIAL FOUND" in scan.stdout, scan
+    print("PASS YARA and ClamAV synthetic detections", flush=True)
+
+
+def plaso_smoke(work: Path) -> None:
+    from mulder.server.tools.extract.plaso import _find_plaso_cmd
+
+    log2timeline, psort = _find_plaso_cmd("log2timeline"), _find_plaso_cmd("psort")
+    assert log2timeline and psort
+    marker = work / "plaso-marker.txt"
+    marker.write_text("synthetic timeline evidence")
+    storage, events = work / "timeline.plaso", work / "events.jsonl"
+    run(
+        *log2timeline,
+        "--storage_file",
+        storage,
+        "--parsers",
+        "filestat",
+        "--status_view",
+        "none",
+        "--single_process",
+        "-u",
+        marker,
+    )
+    run(*psort, "--status_view", "none", "-u", "-o", "json_line", "-w", events, storage)
+    assert any(
+        (event := json.loads(line)).get("data_type") == "fs:stat"
+        and str(event.get("filename", "")).endswith("/plaso-marker.txt")
+        for line in events.read_text().splitlines()
+    )
+    print("PASS Plaso filestat timeline and JSON query", flush=True)
+
+
+def full_smoke() -> None:
+    import mulder
+
+    assert Path(mulder.__file__).is_relative_to("/app/src")
+    assert run("mulder", "--version") == run("mulder-dfir", "--version")
+    assert "investigate" in run("mulder", "investigate", "--help")
+    workspace = Path("/mulder-investigation")
+    assert workspace.stat().st_uid == os.getuid()
+    assert (workspace / ".mcp.json").read_bytes() == Path("/app/.mcp.json").read_bytes()
+    assert run("git", "-C", workspace, "ls-files").strip() == ".mcp.json"
+    assert run("/opt/litellm/bin/python", "-c", "import sys; print(sys.prefix)").strip() == (
+        "/opt/litellm"
+    )
+    proxy = importlib.import_module("mulder.orchestrator.proxy")
+    with proxy.ProxyManager(models=["ollama/smoke"]):
+        print("PASS LiteLLM proxy startup and health", flush=True)
+
+
 def main() -> None:
     assert os.getuid() != 0, "Run through the image entrypoint as mulder"
     assert Path.home() == Path("/home/mulder"), "Unexpected HOME"
-    report = json.loads(run("mulder", "setup", "--verify", "--json", timeout=300))
-    assert report["root"] == "/opt", report["root"]
+    from mulder.assets import install
+    from mulder.assets.fetch import OfflineFetcher
+    from mulder.assets.paths import asset_write_root, bin_dir
+
+    options = install.SetupOptions(verify=True)
+    plan = install.build_plan(options, asset_write_root(), bin_dir())
+    assert plan.write_root == Path("/opt"), plan.write_root
+    install.preflight(plan, options)
+    report = install.provision(plan, options, fetch=OfflineFetcher())
     bad = [
         asset
-        for asset in report["assets"]
-        if asset["selected"] and asset["status"] not in ("up-to-date", "up-to-date (unmanaged)")
+        for asset in report.outcomes
+        if asset.selected and asset.status not in ("up-to-date", "up-to-date (unmanaged)")
     ]
     assert not bad, bad
-    shadowed = [asset for asset in report["assets"] if asset["shadowed_by"]]
+    shadowed = [asset for asset in report.outcomes if asset.shadowed_by]
     assert not shadowed, shadowed
-    assert report["exit"] == 0, report["exit"]
+    assert report.exit_code == 0, report.exit_code
     # Ransomware reference data, read through the code that uses it, and the
     # Hayabusa rules config its logon summary cannot read events without.
     from mulder.server.tools.composite import ransomware_family, remote_access
@@ -335,9 +408,6 @@ def main() -> None:
     assert "external FUSE" in ntfs_version, (
         f"ntfs-3g is not the external-FUSE build: {ntfs_version!r}"
     )
-    proxy = importlib.import_module("mulder.orchestrator.proxy")
-    with proxy.ProxyManager(models=["ollama/smoke"]):
-        print("PASS LiteLLM proxy startup and health", flush=True)
     # Exercise the shared .NET runtime and every installed forensic parser.
     for dll in (
         "AmcacheParser",
@@ -357,6 +427,8 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="mulder-smoke-") as directory:
         work = Path(directory)
+        signature_smoke(work)
+        plaso_smoke(work)
         # One Ethernet/IPv4/UDP DNS query. Offline decoders explicitly ignore
         # checksums so this tiny fixture needs no packet-generation dependency.
         dns = (
@@ -490,6 +562,19 @@ def main() -> None:
             assert any(expected in path.read_text() for path in output.rglob("*.tsv")), name
             assert list(output.rglob("tabler-icons.css")), f"{name} report assets missing"
             print(f"PASS {name} synthetic artifact and HTML assets", flush=True)
+    try:
+        distribution("mulder-dfir")
+    except PackageNotFoundError:
+        assert os.getuid() == os.getgid() == 1000
+        assert Path.cwd() == Path.home()
+        for module in ("claude_agent_sdk", "litellm", "mulder.orchestrator", "mulder.cli"):
+            assert importlib.util.find_spec(module) is None, module
+        for executable in ("claude", "litellm", "entrypoint.sh"):
+            assert shutil.which(executable) is None, executable
+        for excluded_path in ("/app", "/opt/litellm", "/mulder-investigation"):
+            assert not Path(excluded_path).exists(), excluded_path
+    else:
+        full_smoke()
     print("PASS container smoke checks", flush=True)
 
 

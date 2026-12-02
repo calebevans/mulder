@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mulder-mcp-image"
+dynamic = ["version", "dependencies"]
+description = "Internal OCI distribution of the Mulder forensic MCP server"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+[project.scripts]
+mulder = "mulder.mcp_cli:cli"
+
+[tool.hatch.version]
+path = "src/mulder/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mulder"]
+
+[tool.hatch.metadata.hooks.custom]

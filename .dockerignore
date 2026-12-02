@@ -1,7 +1,7 @@
 .git
 .venv
-__pycache__
-*.pyc
+**/__pycache__
+**/*.pyc
 .mypy_cache
 .ruff_cache
 .pre-commit-config.yaml

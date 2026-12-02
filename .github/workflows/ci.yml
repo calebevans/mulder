@@ -134,35 +134,121 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Enable the Docker OCI image store
+        uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build container image
-        id: push
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.12.7"
+          python-version: "3.12"
+
+      - name: Verify production inputs
+        run: python3 scripts/container-requirements.py --check
+
+      - name: Build full image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: Dockerfile
+          target: runtime
           platforms: linux/${{ matrix.arch }}
-          push: false
-          load: true
-          tags: mulder:ci-smoke
+          tags: mulder:ci-full
+          outputs: type=oci,dest=${{ runner.temp }}/mulder-full.tar
+          provenance: false
           cache-from: |
             type=gha,scope=container-${{ matrix.arch }}
+            type=gha,scope=container-mcp-${{ matrix.arch }}
             type=gha,scope=buildkit
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=container-{0}', matrix.arch) || '' }}
 
-      - name: Report container size and layers
+      - name: Load and measure full image
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          docker image inspect mulder:ci-smoke --format 'Image size (bytes): {{.Size}}'
-          docker history mulder:ci-smoke
+          python3 scripts/container-oci.py "$RUNNER_TEMP/mulder-full.tar" --arch "$ARCH" \
+            > "$RUNNER_TEMP/mulder-full-layers.json"
+          docker load -i "$RUNNER_TEMP/mulder-full.tar"
+          rm "$RUNNER_TEMP/mulder-full.tar"
 
-      # Use the normal entrypoint so checks run as the same non-root user as
-      # investigations. Synthetic evidence keeps the tests offline and small.
-      - name: Smoke-test container runtime
+      - name: Build MCP image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: mcp-runtime
+          platforms: linux/${{ matrix.arch }}
+          tags: mulder:ci-mcp
+          outputs: type=oci,dest=${{ runner.temp }}/mulder-mcp.tar
+          provenance: false
+          cache-from: |
+            type=gha,scope=container-mcp-${{ matrix.arch }}
+            type=gha,scope=container-${{ matrix.arch }}
+            type=gha,scope=buildkit
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=container-mcp-{0}', matrix.arch) || '' }}
+
+      - name: Verify MCP layers and compare compressed and unpacked bytes
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          docker run --rm -i --pull=never --network none mulder:ci-smoke \
+          python3 scripts/container-oci.py "$RUNNER_TEMP/mulder-mcp.tar" --arch "$ARCH" --lean \
+            --compare "$RUNNER_TEMP/mulder-full-layers.json" > "$RUNNER_TEMP/mulder-mcp-layers.json"
+          jq .sizes "$RUNNER_TEMP/mulder-mcp-layers.json"
+          docker load -i "$RUNNER_TEMP/mulder-mcp.tar"
+          rm "$RUNNER_TEMP/mulder-mcp.tar"
+
+      - name: Smoke-test both runtimes with offline synthetic evidence
+        run: |
+          docker run --rm -i --pull=never --network none mulder:ci-full \
             python3 - < scripts/container-smoke.py
+          docker run --rm -i --pull=never --network none --entrypoint python3 mulder:ci-mcp \
+            - < scripts/container-smoke.py
+          docker run --rm -i --pull=never --network none --entrypoint python3 mulder:ci-mcp \
+            - < scripts/container-fuse-smoke.py
+          docker run --rm --network none mulder:ci-full uv pip list --python /usr/bin/python3.12 --format json \
+            > "$RUNNER_TEMP/mulder-full-packages.json"
+          docker run --rm --network none --entrypoint uv mulder:ci-mcp pip list --python /usr/bin/python3.12 --format json \
+            > "$RUNNER_TEMP/mulder-mcp-packages.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          def packages(variant):
+              path = Path(sys.argv[1]) / f"mulder-{variant}-packages.json"
+              return {row["name"]: row["version"] for row in json.loads(path.read_text())}
+
+          full, mcp = packages("full"), packages("mcp")
+          assert "claude-agent-sdk" in full and "mulder-dfir" in full
+          assert "mulder-mcp-image" in mcp
+          assert not {"claude-agent-sdk", "litellm", "mulder-dfir"} & mcp.keys()
+          assert {name: full.get(name) for name in mcp if name != "mulder-mcp-image"} == {
+              name: version for name, version in mcp.items() if name != "mulder-mcp-image"
+          }
+          PY
+
+      - name: Compare installed package, full image and MCP image on the wire
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/mulder-dist"
+          uv venv "$RUNNER_TEMP/mulder-package"
+          uv pip install --python "$RUNNER_TEMP/mulder-package/bin/python" \
+            --require-hashes --no-deps \
+            -r docker/mulder-shared-requirements.txt -r docker/mulder-full-requirements.txt
+          uv pip install --python "$RUNNER_TEMP/mulder-package/bin/python" --no-deps \
+            "$RUNNER_TEMP"/mulder-dist/*.whl
+          python3 scripts/container-protocol.py mulder:ci-full mulder:ci-mcp \
+            --package-cli "$RUNNER_TEMP/mulder-package/bin/mulder"
+
+      - name: Upload native image evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-evidence-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/mulder-*-layers.json
+            ${{ runner.temp }}/mulder-*-packages.json
 
   container-check:
     # Preserve the existing required status check, covering both architectures.

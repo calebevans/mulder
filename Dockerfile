@@ -490,8 +490,8 @@ RUN curl -fsSL "https://github.com/phaag/nfdump/archive/refs/tags/v${NFDUMP_VERS
     && /opt/nfdump/bin/nfdump -V \
     && rm -rf /tmp/nfdump*
 
-# Runtime image
-FROM ubuntu:22.04 AS runtime
+# Target-native Python ABI shared by both images and the isolated proxy.
+FROM ubuntu:22.04 AS python-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -513,7 +513,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gosu \
     && add-apt-repository -y ppa:deadsnakes/ppa \
     && apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends python3.12 python3.12-venv \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Shared forensic runtime for both image variants.
+FROM python-runtime AS forensics-runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
         afflib-tools \
         sleuthkit \
         yara \
@@ -552,8 +558,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         outguess \
         libheif-examples \
         p7zip-full \
-        python3.12 \
-        python3.12-venv \
     && (freshclam --quiet || true) \
     && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
     && update-alternatives --install /usr/bin/python python /usr/bin/python3.12 1 \
@@ -561,8 +565,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Set symbol ownership while copying to avoid a second archive-sized chown layer.
-RUN useradd -m -s /bin/bash mulder \
-    && install -d -o mulder -g mulder /home/mulder/.cache \
+RUN groupadd -g 1000 mulder \
+    && useradd -u 1000 -g 1000 -m -s /bin/bash mulder \
+    && install -d -o mulder -g mulder /home/mulder/.mulder /home/mulder/.mulder/cases \
+        /home/mulder/.cache \
         /home/mulder/.cache/volatility3 /home/mulder/.cache/volatility3/symbols
 
 COPY --from=bulk-builder /opt/bulk_extractor /usr/local
@@ -658,7 +664,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         zlib1g-dev libbz2-dev libssl-dev libsqlcipher-dev \
         libffi-dev libsqlite3-dev libfuse3-dev \
     && uv pip install --system --no-cache \
-        volatility3 plaso mvt pysqlcipher3 pyhindsight oletools \
+        volatility3 plaso mvt==2026.11.30 pysqlcipher3 pyhindsight oletools \
     && if [ "$TARGETARCH" = "arm64" ]; then \
         uv pip install --system --no-cache flare-floss; \
     fi \
@@ -671,10 +677,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Keep the v1.6.2 Sigma pair compatible with MVT's packaging pin.
 # Install pure Python forensic tool dependencies
 RUN uv pip install --system --no-cache \
         stix2 evtx jsonpath-ng colorama tqdm aiohttp lark \
-        orjson xxhash pysigma pysigma-backend-sqlite lxml
+        orjson xxhash pysigma==2.1.0 pysigma-backend-sqlite==2.1.1 lxml
 
 # Keep real Git metadata for setup --verify, excluding mobile test fixtures
 # from both the working tree and the partial clone's object store.
@@ -712,24 +719,78 @@ RUN mkdir -p /opt/zircolite/rules/linux \
 
 RUN python3 -c "import pyewf; print('libewf-python', pyewf.get_version())"
 
-COPY . /app
-RUN uv pip install --system --no-cache -e /app
+# The image is already provisioned, so pin the resolver to /opt outright. It is
+# exclusive: without it a bind-mounted host $HOME carrying
+# ~/.local/share/mulder/assets would silently supplement (and could shadow) the
+# image's curated, version-matched tree. `mulder setup` inside the container
+# consequently exits 1 -- /opt is root:root 0755 and the process runs as
+# `mulder` -- which is correct; there is nothing for it to do here.
+ENV MULDER_ASSET_ROOT=/opt
+# Mount a directory of your own YARA rules here to have them used in every scan.
+ENV MULDER_YARA_RULES=/rules/yara
 
-# LiteLLM proxy in isolated venv (hard dependency conflicts with mulder's
-# mcp>=2.0 and rich>=15.0; litellm pins older versions of both).
-RUN python3 -m venv /opt/litellm \
+# Build the isolated proxy with the same native Python ABI and absolute venv
+# path as the full runtime. Neither MCP stages nor production requirements
+# depend on this install.
+FROM python-runtime AS litellm-builder
+RUN --mount=type=bind,source=docker/litellm-requirements.txt,target=/tmp/litellm.txt \
+    python3.12 -m venv /opt/litellm \
     && find /opt/litellm -type d -name __pycache__ -prune -exec rm -rf {} + \
-    && /opt/litellm/bin/pip install --no-cache-dir --no-compile 'litellm[proxy]' pyyaml 'botocore[crt]' \
-    && ln -s /opt/litellm/bin/litellm /usr/local/bin/litellm
+    && /opt/litellm/bin/pip install --no-cache-dir --no-compile -r /tmp/litellm.txt \
+    && /opt/litellm/bin/pip check
 
-RUN mkdir -p /mulder-investigation \
-    && cp /app/.mcp.json /mulder-investigation/.mcp.json \
-    && cd /mulder-investigation && git init && git config user.email "mulder@local" && git config user.name "mulder" && git add -A && git commit -m "init"
+FROM forensics-runtime AS application-dependencies
+RUN --mount=type=bind,source=docker/mulder-shared-requirements.txt,target=/tmp/shared.txt \
+    uv pip install --python /usr/bin/python3.12 --no-cache --no-deps --require-hashes -r /tmp/shared.txt
 
-RUN chown -R mulder:mulder /mulder-investigation
+FROM application-dependencies AS build-backend
+RUN --mount=type=bind,source=docker/build-requirements.txt,target=/tmp/build.txt \
+    uv pip install --python /usr/bin/python3.12 --no-cache --no-deps -r /tmp/build.txt
 
-COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+FROM build-backend AS mcp-wheel
+RUN --network=none \
+    --mount=type=bind,source=src,target=/checkout/src \
+    --mount=type=bind,source=packaging/mcp-image,target=/checkout/packaging/mcp-image \
+    --mount=type=bind,source=pyproject.toml,target=/checkout/pyproject.toml \
+    --mount=type=bind,source=LICENSE,target=/checkout/LICENSE \
+    python3 /checkout/packaging/mcp-image/stage.py /checkout /build/mcp-image \
+    && uv build --wheel --offline --no-build-isolation --python /usr/bin/python3.12 \
+        --out-dir /dist /build/mcp-image \
+    && python3 /checkout/packaging/mcp-image/stage.py /checkout /build/mcp-image \
+        --verify-wheel /dist/*.whl
+
+FROM application-dependencies AS mcp-runtime
+RUN --network=none --mount=type=bind,from=mcp-wheel,source=/dist,target=/dist \
+    uv pip install --python /usr/bin/python3.12 --no-cache --no-deps /dist/*.whl \
+    && uv pip check --python /usr/bin/python3.12
+
+LABEL io.modelcontextprotocol.server.name="io.github.calebevans/mulder"
+ENV HOME=/home/mulder
+WORKDIR /home/mulder
+USER 1000:1000
+ENTRYPOINT ["mulder"]
+CMD ["serve"]
+
+FROM build-backend AS full-runtime-base
+RUN --mount=type=bind,source=docker/mulder-full-requirements.txt,target=/tmp/full.txt \
+    uv pip install --python /usr/bin/python3.12 --no-cache --no-deps --require-hashes -r /tmp/full.txt
+
+COPY --from=litellm-builder /opt/litellm /opt/litellm
+RUN ln -s /opt/litellm/bin/litellm /usr/local/bin/litellm
+
+COPY .mcp.json /mulder-investigation/.mcp.json
+RUN cd /mulder-investigation && git init && git config user.email "mulder@local" \
+    && git config user.name "mulder" && git add -A && git commit -m "init" \
+    && chown -R mulder:mulder /mulder-investigation
+
+FROM full-runtime-base AS runtime
+COPY .mcp.json LICENSE README.md pyproject.toml /app/
+COPY src/ /app/src/
+RUN --network=none \
+    uv pip install --python /usr/bin/python3.12 --no-cache --no-deps --no-build-isolation -e /app \
+    && uv pip check --python /usr/bin/python3.12
+
+COPY --chmod=755 scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # NOTE: disk image mounting is pure FUSE (xmount + ntfs-3g/fuse2fs, see
 # src/mulder/extractors/disk.py) and needs --privileged or
@@ -743,16 +804,6 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # directory this image already creates, populates and git-inits above so
 # container behaviour is unchanged.
 ENV MULDER_CWD=/mulder-investigation
-
-# The image is already provisioned, so pin the resolver to /opt outright. It is
-# exclusive: without it a bind-mounted host $HOME carrying
-# ~/.local/share/mulder/assets would silently supplement (and could shadow) the
-# image's curated, version-matched tree. `mulder setup` inside the container
-# consequently exits 1 -- /opt is root:root 0755 and the process runs as
-# `mulder` -- which is correct; there is nothing for it to do here.
-ENV MULDER_ASSET_ROOT=/opt
-# Mount a directory of your own YARA rules here to have them used in every scan.
-ENV MULDER_YARA_RULES=/rules/yara
 
 HEALTHCHECK --interval=60s --timeout=5s --start-period=10s --retries=3 \
     CMD ["mulder", "--version"]
