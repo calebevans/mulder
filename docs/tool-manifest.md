@@ -1,6 +1,8 @@
 # Mulder MCP Tool Manifest
 
-Every tool is exposed as `mcp__mulder__{name}`. All tools return a dict containing at minimum `tool_call_id` and `status`. Extraction tools additionally return `source_name`, `windows_indexed`, and `line_count`. Write tools (those with a `source_name`) return only metadata plus a 500-character content preview; full output is accessible via `search()` or `get_raw_output()`.
+Use bare names such as `scan_evidence` in MCP `tools/call`. The bundled Claude SDK refers to that tool as `mcp__mulder__scan_evidence`, using the configured server key `mulder`. Role labels describe eligibility in the bundled orchestrator.
+
+Tools that use `tool_response` may return indexed-output metadata such as `source`, `line_count`, and `windows_indexed`, and use a 500-character preview for eligible content. Individual tools can return additional structured fields. Retrieve indexed content using [`search`](#search) or [`get_raw_output`](#get_raw_output) where supported.
 
 **Role Key:** `CATALOG` `EXTRACT_PLANNER` `EXTRACT_EXECUTOR` `EXTRACT_ANALYST` `CROSS_PLANNER` `CROSS_EXECUTOR` `CROSS_ANALYST` `NARRATIVE_PLANNER` `NARRATIVE_EXECUTOR` `NARRATIVE_ANALYST` `REPORT`
 
@@ -149,6 +151,24 @@ List all files and directories (including deleted) from a disk image. Automatica
 **Returns:** `source_name` (tsk.filelist), `windows_indexed`, `line_count`, `partitions_analyzed`
 
 **Roles:** `EXTRACT_EXECUTOR`
+
+### detect_masquerading
+
+Use Sleuth Kit's `fls` to list allocated and deleted entries in a disk image. The tool uses `icat` to sample the file headers of regular entries with supported extensions and reports where recognized content contradicts the extension.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| image_path | str | yes | Server-local path to the disk image |
+| partition_offset | int or null | no | Start sector of one partition. Defaults to null, which uses `mmls` to enumerate candidate partitions or falls back to a resolved offset if none are found |
+| max_files | int | no | Maximum files to sample across partitions (default 5000) |
+| sample_bytes | int | no | Bytes to read from the start of each file (default 8192) |
+| force | bool | no | Bypass the existing-index skip for this image (default false) |
+
+The sampling loop checks a 300-second budget. Each `fls` listing has its own 300-second timeout, so total runtime can exceed the sampling budget.
+
+The summary contains the mismatch count (`mismatches`), `partitions_scanned`, `partitions_skipped` with reasons, `files_listed`, `files_sampled`, `truncated`, and up to 25 inline `hits` with path, detected type, allocation status, inode, timestamps, and partition offset. The tool indexes mismatch records under `tsk.masquerade`. The MCP response includes a compact summary preview and indexing metadata where available. The preview can end before all summary fields or hits are shown. A missing `fls` or `icat` yields `binary_missing`. Failure to list any candidate partition yields `extraction_failed`.
+
+**Roles:** EXTRACT_EXECUTOR
 
 ### run_fsstat
 

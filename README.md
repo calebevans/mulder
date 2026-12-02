@@ -8,7 +8,7 @@
 ### 🏆 1st Place - SANS Institute [Find Evil Hackathon 2026](https://www.sans.org/press/announcements/sans-names-the-five-winners-of-find-evil-2026)
 </div>
 
-Mulder takes a directory of forensic evidence (disk images, memory dumps, PCAPs, event logs) and runs a five-phase autonomous investigation with hard quality gates between each phase. It produces structured incident reports with MITRE ATT&CK mappings, IOC exports, and a full audit trail. An adversarial "Alternative Narrative" phase challenges every finding before the report is generated. All tool invocations go through typed MCP interfaces - never through a shell - and an append-only audit log validates every evidence citation at the API boundary, making findings with fabricated evidence citations structurally impossible to submit.
+Mulder takes a directory of forensic evidence (disk images, memory dumps, PCAPs, event logs) and runs a five-phase autonomous investigation with hard quality gates between each phase. It produces structured incident reports with MITRE ATT&CK mappings, IOC exports, and a case audit trail. An adversarial "Alternative Narrative" phase challenges every finding before the report is generated. Bundled agent sessions call typed MCP tools. The tool API validates evidence citations against recorded call IDs.
 
 ## Results
 
@@ -48,7 +48,7 @@ Each gate validates structural criteria (minimum sources indexed, findings submi
 
 ## Key Design Decisions
 
-**No shell access, no built-in tools.** All 140+ tool invocations go through typed MCP interfaces with validated parameters. Every Claude Code built-in tool (Bash, Read, Grep, Glob, Write, Edit, WebFetch, WebSearch, ...) is disabled for every agent session, so the agent never gets a shell, never reads evidence or writes the workspace outside the audit log, and never reaches the network. Every action is auditable and every parameter is constrained to its declared type.
+**Tool controls in bundled agent sessions.** The orchestrator disables Claude Code built-ins and filters MCP tools by role. Tool-specific validations and case audit records provide application-level controls. Standalone MCP clients choose their own tool approvals and can call registered tools with the filesystem permissions of the server process. See the [Security Model](docs/architecture.md#security-model).
 
 **Anti-hallucination at the API boundary.** Every finding must cite `evidence_refs` that are real `tool_call_id` values from the append-only audit log. The MCP server validates these references at submission time and rejects findings that cite nonexistent tool calls. Timestamps are validated as ISO-8601 and auto-nullified when they appear fabricated. This is enforced architecturally, not by prompting.
 
@@ -73,45 +73,24 @@ On first run mulder creates a working directory at `~/.mulder/workspace` (overri
 
 `mulder setup` downloads everything mulder owns - rule sets, signatures, and helper binaries - in one run (~2.2 GB, no `sudo`, refuses to run as root). It pins the same versions the container image uses. The rest of the forensic toolchain (Sleuth Kit, plaso, Zeek, `dotnet`) is your OS's job; SIFT already provides all of it except the `yara` binary above. See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#native-install) for the full picture. The container remains available if you would rather not install anything at all.
 
-### Run with Docker (everything preinstalled)
+### Run with Docker
+
+With Docker running, export `ANTHROPIC_API_KEY` in your shell for this investigation. Replace `/absolute/evidence` with an existing host directory. Use a dedicated case directory because the full image's entrypoint adjusts its ownership and permissions.
 
 ```bash
-docker pull ghcr.io/calebevans/mulder:1.6.2
+mkdir -p "$HOME/mulder-cases"
+docker run --rm -i \
+  -v "/absolute/evidence:/evidence:ro" \
+  -v "$HOME/mulder-cases:/home/mulder/.mulder/cases" \
+  -e ANTHROPIC_API_KEY \
+  ghcr.io/calebevans/mulder:1.6.2 mulder investigate /evidence my-case-id
 ```
 
-```bash
-mkdir -p ~/mulder-cases
-
-docker run -it --privileged \
-  -v /path/to/evidence:/evidence:ro \
-  -v ~/mulder-cases:/home/mulder/.mulder/cases \
-  -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
-  ghcr.io/calebevans/mulder:1.6.2
-```
-
-```bash
-mulder investigate /evidence my-case-id
-```
-
-For Vertex AI, Amazon Bedrock, non-Anthropic models via LiteLLM, and full CLI options, see the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md).
+See the [Usage Guide](docs/usage-guide.md#running-a-container) for Vertex AI, Bedrock, and disk operations that need FUSE.
 
 ### Use as an MCP server
 
-Add to `claude_desktop_config.json` / `.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "mulder": {
-      "type": "stdio",
-      "command": "mulder",
-      "args": ["serve"]
-    }
-  }
-}
-```
-
-Without installing first, `uvx mulder-dfir serve` works too.
+Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.2 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](docs/usage-guide.md#pending-mcp-only-image) is pending.
 
 ### Case Briefing (Optional)
 
@@ -160,7 +139,7 @@ Each investigation produces:
 
 - **Markdown and HTML reports** - executive summary, attack timeline, findings with MITRE ATT&CK mappings, IOC tables, and audit trail ([example HTML reports](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run1/ndlc.report.html))
 - **Per-case SQLite database** - FTS5 full-text search across all indexed evidence
-- **Append-only audit log** - JSONL recording every tool invocation with BLAKE2b output hashes
+- **Append-only audit log** - JSONL with case tool-call records and output hashes
 - **Optional exports** - STIX 2.1 IOC bundle, CSV IOC list, and MITRE ATT&CK Navigator layer via `mulder export-iocs` and `mulder export-navigator`
 
 ## Documentation

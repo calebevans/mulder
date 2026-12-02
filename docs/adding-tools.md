@@ -345,6 +345,8 @@ Confirm the tool registers correctly by running the test suite, which validates 
 pytest tests/ -k tool
 ```
 
+Compare the tool headings in [the manifest](tool-manifest.md) with the bare names returned by standalone MCP `tools/list`. Follow every `nextCursor` and include all dynamically registered EZ parsers. Exclude category headings. Check for duplicates in each list and report both set differences. The sets should match. For each changed tool entry, also check required parameters and defaults against the returned input schema. The packaged `tool_guide.json` is a separate in-app reference.
+
 For extraction tools, run a small test case. This requires a valid `.mcp.json` configuration in the working directory (or the container default) so the orchestrator can connect to the MCP server:
 
 ```bash

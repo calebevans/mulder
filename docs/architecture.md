@@ -1,6 +1,6 @@
 # Architecture
 
-Mulder is a forensic investigation platform consisting of two core components: an MCP server that exposes 140+ typed forensic tools with no shell access, and an agentic orchestrator that runs multi-phase investigations with quality gates.
+Mulder is a forensic investigation platform consisting of two core components: an MCP server that exposes typed forensic tools, and an orchestrator that runs multi-phase investigations with quality gates.
 
 ## System Overview
 
@@ -402,7 +402,7 @@ The `Role` flag enum covers every pipeline slot: `CATALOG`, `EXTRACT_PLANNER`, `
 
 ### Enforcement
 
-The Agent SDK's `allowed_tools` option only auto-approves permissions; with `permission_mode="bypassPermissions"` it restricts nothing, and `disallowed_tools` is the only option that removes a tool from the model's context. `SessionExecutor` therefore passes every registered mulder tool that is *not* on the role's allowlist as `disallowed_tools` (`off_role_tools` in `session.py`). An analyst never sees `run_mmls`; an executor sees the plan's tools plus its control tools (`open_case`, `start_extraction_batch`, `wait_all`, ...). The CLI does the enforcing; the MCP server runs any tool a connected client calls directly, with one exception. Each session's `mulder serve` entry gets the session's allowlist in `MULDER_ALLOWED_TOOLS`, and the two dispatchers, `run_parallel` and `start_extraction_batch`, refuse any task whose tool is not on it (`may_dispatch` in `tool_access.py`), so a session cannot reach through a batch a tool it cannot call itself. A standalone `mulder serve`, where the variable is unset, is unrestricted.
+In bundled Agent SDK sessions, `allowed_tools` auto-approves the role's tool calls and the Claude CLI applies `disallowed_tools` to remove off-role tools from the model's context. For example, an extraction executor sees its plan tools plus the control tools needed to open cases and manage jobs. The orchestrator also sets `MULDER_ALLOWED_TOOLS` for its child server. The `run_parallel` and `start_extraction_batch` dispatchers check it before invoking a tool on behalf of a session. Direct MCP calls to registered tools follow each tool's application-level validation. The variable governs those dispatchers only.
 
 Claude Code's own built-in tools (`Read`, `Grep`, `Glob`, `Write`, `Edit`, `WebFetch`, `WebSearch`, `Task`, `Skill`, ... about thirty in the bundled CLI) are disabled wholesale with the SDK's `tools=[]` option (`--tools ""`), which removes every built-in while MCP tools stay loaded. This is set in `SessionExecutor._shared_options`, so it covers role sessions, continuation and remediation sessions, JSON repair and utility queries alike. Without it a model can read `/evidence` and the workspace with `Read`/`Grep`/`Glob`, write the workspace, or reach the network, all outside the audit log and the `evidence_refs` validation (issue #213). `Bash`/`Shell` remain on each phase's `disallowed_tools` list as belt and braces.
 
@@ -750,7 +750,7 @@ flowchart TB
     mulderUser --> mulderCLI
 ```
 
-The container runs with `--privileged` (or `--cap-add SYS_ADMIN --device /dev/fuse`) to support FUSE: `ewfmount`, `guestmount`, and the `xmount` + `ntfs-3g`/`fuse2fs` stack that `mount_disk_image()` uses. Mounting never uses the kernel `mount -o loop` path, so it works as the unprivileged `mulder` user and needs no loop devices.
+For disk operations that mount filesystems, the container needs FUSE access for `ewfmount`, `guestmount`, and the `xmount` + `ntfs-3g`/`fuse2fs` stack used by `mount_disk_image()`. See [Docker options for FUSE](usage-guide.md#fuse-for-disk-operations). These user-space mounts run as the unprivileged `mulder` user and need no loop devices.
 
 ## Evidence Reference Validation
 
@@ -770,12 +770,17 @@ Several enrichment tools are available for agents to call during relevant phases
 
 ## Security Model
 
-### No Shell Access
+### Bundled Sessions and Standalone Clients
 
-The MCP server exposes only typed tool functions. Every Claude Code built-in tool (Bash, Read, Grep, Glob, Write, Edit, WebFetch, WebSearch, Task, ...) is disabled for every agent session with the SDK's `tools=[]` option, and Shell/Bash are additionally on each phase's `disallowed_tools` list. All evidence access goes through audited MCP tools; there is no unaudited way for the model to read evidence, write the workspace, or reach the network.
+Bundled agent sessions disable Claude Code built-ins such as Bash, Read, Edit, and WebFetch using the SDK's `tools=[]` and filter the MCP tools each role sees through the [tool access controls](#tool-access-control).
 
-`run_radare2` also enables radare2's own sandbox before executing the requested
-command batch, blocking shell escapes, writes, and opening additional files.
+Standalone `mulder serve` exposes its registered tools to the connected MCP client. The client controls its own model and tool approvals. Trust that client with the files and writes available to Mulder's process. Tools can read accessible files, write case data and tool-specific outputs, and execute configured forensic helpers as the server user. Some tools check paths against the case, while `scan_evidence` resolves paths supplied by the caller on the server filesystem. There is no general evidence-root sandbox. Use service-account filesystem permissions and read-only evidence mounts with a dedicated writable case directory. Case auditing records application events, with some records requiring an active case.
+
+### Transport and Network Access
+
+The default stdio server starts without model-provider credentials. The connected client controls the data it sends to its own model, and invoked enrichment tools may send indicator data to external services.
+
+For native HTTP, run `mulder serve --transport streamable-http` and connect to `http://127.0.0.1:8000/mcp`. With a nonempty `MULDER_HTTP_TOKEN`, clients send `Authorization: Bearer <token>` on every request. Without a token, any reachable client can call the tools and the server logs a warning. Bearer authentication gates access to the tools. Clients of the same server process share its active case and have no per-user tool or case isolation. Plain HTTP supplies no transport encryption. The HTTP-only `--host` flag defaults to loopback. Non-loopback binds disable the SDK's default DNS-rebinding protection.
 
 ### Read-Only SQLite Authorizer
 
@@ -787,7 +792,7 @@ When the agent calls `submit_finding`, every entry in `evidence_refs` is validat
 
 ### Path Traversal Protection
 
-`read_evidence_file` and `list_directory` validate that requested paths resolve to allowed roots using `Path.resolve()` for symlink canonicalization. Archive extraction filters prevent Zip Slip and tar traversal attacks.
+`read_evidence_file` and `list_directory` validate that requested paths resolve to allowed roots using `Path.resolve()` for symlink canonicalization. Archive extraction filters check for Zip Slip and tar traversal. The `run_radare2` tool enables radare2's sandbox for its command batch.
 
 Case IDs are validated as a single path segment without separators or control
 characters before opening a case database. Explicit archive destinations must
@@ -798,11 +803,11 @@ when no case is open), including when symlinks are present.
 
 Full-text search queries are sanitized before execution. Special characters with FTS5 syntax meaning are escaped, and pipe-separated terms (common LLM mistakes) are converted to proper `OR` operators.
 
-### Non-Root Container
+### Server Identity and Paths
 
-The entrypoint handles credential copying and ownership fixups before running
-the requested command as the `mulder` user via `gosu`. `docker exec` bypasses the
-entrypoint; use `docker exec -u mulder` for investigations in an existing container.
+The full-image entrypoint handles credential copying and ownership fixups before running the requested command as the `mulder` user via `gosu`. Use `docker exec -u mulder` for investigations in an existing container. The full image uses `MULDER_ASSET_ROOT=/opt` for forensic assets, `MULDER_CWD=/mulder-investigation` for the investigation workspace, and `MULDER_YARA_RULES=/rules/yara` for custom rules. See [Docker mounts](usage-guide.md#volume-mounts).
+
+Native tools use the service account's executable `PATH` and configured helper and asset paths. See [native dependencies and setup](usage-guide.md#native-install) and [ALEAPP and iLEAPP dependencies](usage-guide.md#aleapp-and-ileapp-dependencies). Set `MULDER_DB_DIR` or pass `serve --db-dir` to choose a writable case directory.
 
 ## Per-Model Token Tracking
 
@@ -835,9 +840,9 @@ stderr stays suppressed by default.
 
 ## Audit and Provenance
 
-Each case has an append-only JSONL file (`{case_id}.audit.jsonl`) recording:
+Each case has an append-only JSONL application audit file (`{case_id}.audit.jsonl`) that records events associated with that case:
 
-1. **tool_call**: Every MCP tool invocation with `tool_call_id`, parameters, SHA-256 hash of output, timestamp, duration, and optional `batch_id`
+1. **tool_call** records include `tool_call_id`, parameters, BLAKE2b hash of output, timestamp, duration, and optional `batch_id`
 2. **ingestion**: Each source extraction with source path, hash, extractor name, window count, and duration
 3. **finding**: Each finding submission with finding ID and evidence references
 
