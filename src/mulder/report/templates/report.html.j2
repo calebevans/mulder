@@ -709,7 +709,8 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       and can help a reviewer trace evidence. Reference checks do not establish
       that the calls substantiate a claim.
       {% if evidence_integrity %}The case database contains SHA-256 hashes for {{ evidence_integrity | length }} file{{ '' if evidence_integrity | length == 1 else 's' }}.{% endif %}
-      {{ total_tool_calls }} tool calls executed across {{ sources | length }} indexed sources as recorded in the available JSONL audit log.
+      Tool calls recorded in the available JSONL audit log: {{ total_tool_calls }}.
+      Indexed sources: {{ sources_list | length }}.
     </div>
   </div>
 

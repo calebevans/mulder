@@ -106,6 +106,8 @@ def test_catalog_and_reports_record_each_scoped_segment(
     for report in _reports(db_dir):
         assert "4 of 4 observed segment files hashed" in report
         assert "Acquisition completeness is unverified" in report
+        assert "Tool calls recorded in the available JSONL audit log: 1." in report
+        assert "Indexed sources: 0." in report
         for path, digest in expected.items():
             assert path in report
             assert digest in report
