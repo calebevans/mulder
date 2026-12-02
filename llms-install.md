@@ -67,6 +67,12 @@ manifest shows the sample file. Reconnect the server and call `list_cases`
 again to verify that the case persisted. Mulder tool calls use container paths
 such as `/evidence`.
 
+The Cline Marketplace catalog entry starts with a read-only Docker volume at
+`/evidence` so it can connect before you select host evidence. After installing
+from the catalog, replace the mount argument containing
+`source=mulder-cline-evidence` with the read-only bind mount above. Reconnect
+Mulder after saving.
+
 If Cline cannot connect, check that Docker is running, Cline can find the
 `docker` executable, and the evidence path exists on the Docker host. Use
 `-i` to keep the MCP connection open and leave TTY allocation disabled.
