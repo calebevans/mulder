@@ -150,21 +150,43 @@ def inspect_oci(
         if len(descriptors) == 1 and descriptors[0]["mediaType"].endswith("image.index.v1+json"):
             descriptors = read_json(descriptors[0])["manifests"]
         images = []
+        runtime_digests = set()
+        attestation_subjects = set()
         for descriptor in descriptors:
             manifest = read_json(descriptor)
             config = read_json(manifest["config"])
             platform = (config.get("os"), config.get("architecture"))
-            if (
-                platform == ("unknown", "unknown")
-                and descriptor.get("annotations", {}).get("vnd.docker.reference.type")
-                == "attestation-manifest"
-            ):
+            annotations = descriptor.get("annotations", {})
+            if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+                subject = annotations.get("vnd.docker.reference.digest")
+                descriptor_platform = descriptor.get("platform", {})
+                if descriptor_platform != {"os": "unknown", "architecture": "unknown"}:
+                    raise ValueError("Unexpected attestation descriptor platform")
+                if platform != ("unknown", "unknown") and not (
+                    config == {}
+                    and manifest["config"]["mediaType"] == "application/vnd.oci.empty.v1+json"
+                    and manifest.get("artifactType")
+                    == "application/vnd.docker.attestation.manifest.v1+json"
+                    and manifest.get("subject", {}).get("digest") == subject
+                ):
+                    raise ValueError("Unexpected attestation manifest configuration")
+                attestation_subjects.add(subject)
                 continue
+            descriptor_platform = descriptor.get("platform")
             if platform != ("linux", arch):
                 raise ValueError(f"Unexpected platform {platform}")
+            if (
+                descriptor_platform is not None
+                and (descriptor_platform.get("os"), descriptor_platform.get("architecture"))
+                != platform
+            ):
+                raise ValueError(f"Unexpected runtime descriptor platform {descriptor_platform}")
             images.append((manifest, config))
+            runtime_digests.add(descriptor["digest"])
         if len(images) != 1:
             raise ValueError(f"Expected one {arch} image, got {len(images)}")
+        if not attestation_subjects <= runtime_digests:
+            raise ValueError("Attestation descriptor does not reference the runtime image")
 
         manifest, config = images[0]
         settings = config["config"]
