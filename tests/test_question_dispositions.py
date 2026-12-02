@@ -1156,6 +1156,7 @@ def test_the_examined_line_counts_what_the_citation_gate_counts(case: _Case) -> 
     case.finding("[NEGATIVE] No log clearing", case.searched("1102"), "")
     server_app.get_ctx().audit.log_tool_call("tc_failed", "run_hayabusa", {}, "h", status="error")
 
+    _tool("submit_narrative", narrative="Review included a check for log clearing.")
     gates = _tool("check_finalize_readiness")["gates"]
     citation = next(g for g in gates if g["name"] == "evidence_citation_coverage")
     markdown = Path(_tool("finalize_report")["report_path"]).read_text()

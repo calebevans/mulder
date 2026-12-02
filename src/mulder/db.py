@@ -1259,7 +1259,7 @@ class CaseDB:
             stmt = stmt.where(report_attempts_t.c.status == "succeeded")
         with self._engine.connect() as conn:
             try:
-                return conn.execute(stmt).mappings().first()
+                return cast(Mapping[str, Any] | None, conn.execute(stmt).mappings().first())
             except OperationalError as exc:
                 if "no such table: report_attempts" not in str(exc.orig):
                     raise

@@ -12,8 +12,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import time
 from collections.abc import AsyncIterator
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -50,6 +50,7 @@ from mulder.orchestrator.runner import Orchestrator
 from mulder.orchestrator.session import SessionExecutor
 from mulder.orchestrator.types import InvestigationResult, PhaseResult
 from mulder.report.case_report import write_case_report
+from mulder.report.provenance import artifact_digest
 
 CASE = "test-case"
 OPUS = {
@@ -490,6 +491,21 @@ class _Run:
             systems = [{"name": name} for name in self.systems]
             text = json.dumps({"case_id": CASE, "evidence_root": "/evidence", "systems": systems})
         elif role == "report":
+            directory = self.orch._db_dir
+            if not (directory / f"{CASE}.db").exists():
+                with CaseDB.create(CASE, "/evidence", directory):
+                    pass
+            report = directory / f"{CASE}.report.md"
+            report.write_text("# Report")
+            with CaseDB.open(CASE, directory) as db:
+                db.record_report_attempt("attempt", self.orch.report_run_id, "running")
+                db.finish_report_attempt(
+                    "attempt",
+                    "succeeded",
+                    snapshot=db.report_revisions()[0],
+                    artifacts={report.name: artifact_digest(report)},
+                    audit_prefix=(0, sha256(b"").hexdigest()),
+                )
             text = "done"
         elif kind == "planner":
             task = {"tool": _PLAN_TOOL[phase], "args": {}, "purpose": "test"}
@@ -520,10 +536,6 @@ class _Run:
         with (
             patch("mulder.orchestrator.session.query", self.query),
             patch.object(self.orch, "_validate_phase", side_effect=self.gate),
-            patch(
-                "mulder.orchestrator.runner.run_report_written",
-                side_effect=lambda *_: "report" in self.sessions,
-            ),
             patch.object(self.orch, "_start_proxy_if_needed"),
             patch.object(self.orch._log_tailer, "start"),
             patch.object(self.orch._server, "build_consistency_report", return_value=""),
@@ -739,7 +751,6 @@ class TestPipeline:
         The check is the real ``check_finalize_readiness`` on a real case
         database; ``finalize_report`` enforces the same gates.
         """
-        started = time.time()
         _case(tmp_path, findings)
         # host-a's executor takes the run into the reserve: no analyst ever runs.
         run = _Run(tmp_path, 10_000, _costs(**{"extraction.executor": 4_500}))
@@ -757,7 +768,7 @@ class TestPipeline:
             "Too few findings for finalize_report; skipping the report phase"
         )
         # The partial report takes over, with the budget as its reason.
-        written = write_fallback_report(run.orch, CASE, tmp_path, started, result.budget_stop)
+        written = write_fallback_report(run.orch, CASE, tmp_path, result.budget_stop)
         assert written is not None and written.findings == 2
         banner = written.markdown.read_text()
         assert (
@@ -774,7 +785,6 @@ class TestPipeline:
         self, tmp_path: Path
     ) -> None:
         """The report session wrote the report, ran out of turns and spent the budget."""
-        started = time.time()
         costs = _costs(**{_CONSOLIDATION: 3_000}, report=6_000)
         run = _Run(tmp_path, 10_000, costs, {"report": "error_max_turns"})
         result = await run.run()
@@ -791,7 +801,7 @@ class TestPipeline:
         assert str(result.budget_stop) == (
             "5,500 of 10,000 tokens used; 5,000 are held back for the report"
         )
-        assert write_fallback_report(run.orch, CASE, tmp_path, started, result.budget_stop) is None
+        assert write_fallback_report(run.orch, CASE, tmp_path, result.budget_stop) is None
         dashboard, buf = _dashboard(run.orch.budget)
         dashboard.print_summary(result)
         assert "MISSING" not in buf.getvalue()

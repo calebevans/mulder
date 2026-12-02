@@ -235,10 +235,14 @@ class Orchestrator:
         self.report_run_id = uuid4().hex
         self.env[RUN_ID_ENV] = self.report_run_id
         if (self._db_dir / f"{self._case_id}.db").is_file():
-            with CaseDB.open(self._case_id, self._db_dir) as db:
-                db.record_report_attempt(
-                    self.report_run_id, self.report_run_id, "skipped", UNATTEMPTED
-                )
+            try:
+                with CaseDB.open(self._case_id, self._db_dir) as db:
+                    db.record_report_attempt(
+                        self.report_run_id, self.report_run_id, "skipped", UNATTEMPTED
+                    )
+            except Exception:
+                # Catalog still owns recovery of a database it cannot open.
+                logger.warning("Could not record report run in the existing case", exc_info=True)
 
         self._start_proxy_if_needed()
         self._running = True
