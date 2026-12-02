@@ -740,6 +740,7 @@ def test_a_finding_of_substance_is_never_reported_as_no_incident(case: _Case) ->
     assert "no_incident" not in summary and summary["significant_findings"] == 1
     assert not validate_cross_system(summary).passed  # a high finding still needs a mapping
 
+    _tool("submit_narrative", narrative="The evidence showed an unauthorised remote logon.")
     markdown = Path(_tool("finalize_report")["report_path"]).read_text()
 
     assert STATEMENT not in markdown
@@ -770,8 +771,8 @@ def test_mulder_report_renders_the_same_outcome_from_the_database(case: _Case) -
     result = CliRunner().invoke(cli, ["report", "clean", "--db-dir", str(case.db_dir)])
 
     assert result.exit_code == 0, result.output
-    assert STATEMENT in (case.db_dir / "clean.report.md").read_text()
-    assert STATEMENT in (case.db_dir / "clean.report.html").read_text()
+    assert STATEMENT in next(case.db_dir.glob("clean.offline.*/clean.report.md")).read_text()
+    assert STATEMENT in next(case.db_dir.glob("clean.offline.*/clean.report.html")).read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -830,14 +831,12 @@ def test_mulder_report_and_the_partial_report_name_a_system_never_analysed(case:
     case.bridge.cleanup()
 
     result = CliRunner().invoke(cli, ["report", "clean", "--db-dir", str(case.db_dir)])
-    partial = write_case_report(
-        "clean", case.db_dir, ["Stopped in phase: report"], "clean.partial"
-    )
+    partial = write_case_report("clean", case.db_dir, ["Stopped in phase: report"])
 
     assert result.exit_code == 0, result.output
-    for stem in ("clean", "clean.partial"):
-        markdown = (case.db_dir / f"{stem}.report.md").read_text()
-        html = (case.db_dir / f"{stem}.report.html").read_text()
+    for kind in ("offline", "partial"):
+        markdown = next(case.db_dir.glob(f"clean.{kind}.*/clean.report.md")).read_text()
+        html = next(case.db_dir.glob(f"clean.{kind}.*/clean.report.html")).read_text()
         assert STATEMENT not in markdown and STATEMENT not in html
         assert "- `WS'02' <img src=x onerror=alert(1)>` (plans rejected: 1)" in markdown
         assert "WS`02` &lt;img src=x onerror=alert(1)&gt;</span> (plans rejected: 1)" in html

@@ -154,6 +154,53 @@ questions_t = Table(
     Column("recorded_at", Text, nullable=False),
 )
 
+report_revisions_t = Table(
+    "report_revisions",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("snapshot", Integer, nullable=False),
+    Column("findings", Integer, nullable=False),
+    Column("narrative", Integer),
+)
+
+report_attempts_t = Table(
+    "report_attempts",
+    metadata,
+    Column("sequence", Integer, primary_key=True),
+    Column("attempt_id", Text, nullable=False, unique=True),
+    Column("run_id", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("detail", Text, nullable=False),
+    Column("snapshot", Integer),
+    Column("artifacts", Text),
+    Column("audit_prefix", Text),
+)
+
+
+def _install_report_revisions(conn: Connection) -> None:
+    """Track changes to saved case inputs in the same transactions as the changes."""
+    for table in (report_revisions_t, report_attempts_t):
+        conn.execute(CreateTable(table, if_not_exists=True))
+    conn.execute(text("INSERT OR IGNORE INTO report_revisions VALUES (1, 0, 0, NULL)"))
+    for table_name in (
+        "case_metadata",
+        "findings",
+        "sources",
+        "windows",
+        "evidence_registry",
+        "investigation_questions",
+        "kv_store",
+    ):
+        increment = ", findings = findings + 1" if table_name == "findings" else ""
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            conn.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS report_{table_name}_{op} "
+                f"AFTER {op} ON {table_name} BEGIN "
+                f"UPDATE report_revisions SET snapshot = snapshot + 1{increment} "
+                "WHERE id = 1; END"
+            )
+
+
 _FTS_CREATE = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS windows_fts USING fts5("
     "    raw_text, content=windows, content_rowid=window_id"
@@ -544,6 +591,7 @@ class CaseDB:
             conn.execute(text(_IX_WINDOWS_SOURCE_LINE))
             for statement in _LOG_TABLES_CREATE:
                 conn.execute(text(statement))
+            _install_report_revisions(conn)
             now = datetime.now(UTC).isoformat()
             conn.execute(
                 insert(case_metadata_t).values(
@@ -551,6 +599,14 @@ class CaseDB:
                     ingested_at=now,
                     evidence_root=evidence_root,
                     extractor_versions=json.dumps({}),
+                )
+            )
+            conn.execute(
+                insert(report_attempts_t).values(
+                    attempt_id=uuid4().hex,
+                    run_id="",
+                    status="skipped",
+                    detail="No finalization call recorded since case creation.",
                 )
             )
         return db
@@ -578,6 +634,7 @@ class CaseDB:
             # IF NOT EXISTS, not a check-then-create: every session's server
             # opens the case, several at once during extraction.
             conn.execute(CreateTable(questions_t, if_not_exists=True))
+            _install_report_revisions(conn)
         return db
 
     def close(self) -> None:
@@ -1124,6 +1181,90 @@ class CaseDB:
             narrative=narrative,
         )
 
+    def report_revisions(self) -> tuple[int, int, int | None]:
+        """Return the case, findings and captured narrative revisions, or legacy defaults."""
+        with self._engine.connect() as conn:
+            try:
+                row = conn.execute(
+                    select(
+                        report_revisions_t.c.snapshot,
+                        report_revisions_t.c.findings,
+                        report_revisions_t.c.narrative,
+                    )
+                ).one()
+            except OperationalError as exc:
+                if "no such table: report_revisions" not in str(exc.orig):
+                    raise
+                return 0, 0, None
+        return row.snapshot, row.findings, row.narrative
+
+    def record_report_attempt(
+        self,
+        attempt_id: str,
+        run_id: str,
+        status: str,
+        detail: str = "",
+    ) -> None:
+        """Record the start of a run or a finalization call, once per identity."""
+        self.write(
+            lambda conn: conn.execute(
+                insert(report_attempts_t)
+                .prefix_with("OR IGNORE")
+                .values(attempt_id=attempt_id, run_id=run_id, status=status, detail=detail)
+            )
+        )
+
+    def finish_report_attempt(
+        self,
+        attempt_id: str,
+        status: str,
+        detail: str = "",
+        snapshot: int | None = None,
+        artifacts: Mapping[str, str] | None = None,
+        audit_prefix: tuple[int, str] | None = None,
+    ) -> None:
+        """Set an outcome, committing success only if its case snapshot still matches."""
+
+        def finish(conn: Connection) -> None:
+            stmt = update(report_attempts_t).where(report_attempts_t.c.attempt_id == attempt_id)
+            if snapshot is not None:
+                stmt = stmt.where(
+                    select(report_revisions_t.c.snapshot).scalar_subquery() == snapshot
+                )
+            result = conn.execute(
+                stmt.values(
+                    status=status,
+                    detail=detail,
+                    snapshot=snapshot,
+                    artifacts=json.dumps(artifacts) if artifacts else None,
+                    audit_prefix=json.dumps(audit_prefix) if audit_prefix else None,
+                )
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("Case changed during report generation. Retry finalization.")
+
+        self.write(finish)
+
+    def latest_report_attempt(
+        self,
+        run_id: str | None = None,
+        *,
+        successful: bool = False,
+    ) -> Mapping[str, Any] | None:
+        """Return the most recent attempt, optionally restricted to a run or success."""
+        stmt = select(report_attempts_t).order_by(report_attempts_t.c.sequence.desc()).limit(1)
+        if run_id is not None:
+            stmt = stmt.where(report_attempts_t.c.run_id == run_id)
+        if successful:
+            stmt = stmt.where(report_attempts_t.c.status == "succeeded")
+        with self._engine.connect() as conn:
+            try:
+                return conn.execute(stmt).mappings().first()
+            except OperationalError as exc:
+                if "no such table: report_attempts" not in str(exc.orig):
+                    raise
+                return None
+
     def set_narrative(self, narrative: str) -> None:
         """Store or replace the investigation narrative in case metadata."""
         case_id = self._get_case_id()
@@ -1134,6 +1275,10 @@ class CaseDB:
                     update(case_metadata_t)
                     .where(case_metadata_t.c.case_id == case_id)
                     .values(narrative=narrative)
+                )
+
+                conn.execute(
+                    update(report_revisions_t).values(narrative=report_revisions_t.c.findings)
                 )
 
         self._wq.submit(_do_update)

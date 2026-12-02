@@ -6,7 +6,6 @@ import logging
 import os
 import signal
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
@@ -45,18 +44,32 @@ _EFFORT_LEVELS: tuple[str, ...] = get_args(EffortLevel)
 
 def _echo_report_paths(written: WrittenReport, err: bool = False) -> None:
     """Print where a report was written, one line per format."""
+    from mulder.report.provenance import RAW_HTML_WARNING
+
+    for line in written.provenance:
+        click.echo(f"  {''.join(c if c.isprintable() else ' ' for c in line)}", err=err)
     click.echo(f"  Markdown: {written.markdown}", err=err)
     if written.html is not None:
         click.echo(f"  HTML:     {written.html}", err=err)
+        click.echo(f"  Warning: {RAW_HTML_WARNING}", err=True)
     else:
         click.echo(f"  HTML generation failed: {written.html_error}", err=True)
+
+
+def _echo_finalized_report(case_id: str, db_dir: Path, run_id: str) -> None:
+    from mulder.report.provenance import RAW_HTML_WARNING, current_run_artifacts
+
+    paths = current_run_artifacts(case_id, db_dir, run_id)
+    for path in paths:
+        click.echo(f"  {'HTML' if path.suffix == '.html' else 'Markdown'}: {path}")
+    if any(path.suffix == ".html" for path in paths):
+        click.echo(f"  Warning: {RAW_HTML_WARNING}", err=True)
 
 
 def _leave_partial_report(
     orchestrator: Orchestrator,
     case_id: str,
     db_dir: Path,
-    started_at: float,
     error: BaseException | None,
 ) -> None:
     """Render what the case database holds when a run ends without a report.
@@ -66,12 +79,13 @@ def _leave_partial_report(
     from mulder.orchestrator.fallback import write_fallback_report
 
     try:
-        written = write_fallback_report(orchestrator, case_id, db_dir, started_at, error)
+        written = write_fallback_report(orchestrator, case_id, db_dir, error)
+        if written is None:
+            _echo_finalized_report(case_id, db_dir, orchestrator.report_run_id)
+            return
     except Exception as exc:
         logging.getLogger(__name__).warning("Partial report failed", exc_info=True)
         click.echo(f"\nCould not render a partial report: {exc}", err=True)
-        return
-    if written is None:
         return
     click.echo(
         "\nInvestigation INCOMPLETE. Partial report rendered from the case database "
@@ -79,9 +93,6 @@ def _leave_partial_report(
         err=True,
     )
     _echo_report_paths(written, err=True)
-    earlier = db_dir / f"{case_id}.report.md"
-    if written.markdown != earlier:
-        click.echo(f"  The report an earlier run left was kept: {earlier}", err=True)
 
 
 def _is_interactive() -> bool:
@@ -113,6 +124,12 @@ def report(case_id: str, db_dir: str) -> None:
     the MCP server to be running.
     """
     from mulder.report.case_report import write_case_report
+    from mulder.server.app import validate_case_id
+
+    try:
+        validate_case_id(case_id)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     db_dir_path = Path(db_dir).expanduser()
     db_path = db_dir_path / f"{case_id}.db"
@@ -372,7 +389,6 @@ def investigate(
         OutOfCreditError,
     )
 
-    started_at = time.time()
     # ``docker stop`` and runner timeouts send SIGTERM. End the way Ctrl-C
     # does, so sessions are closed and the partial report is still written.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -382,7 +398,7 @@ def investigate(
         try:
             return asyncio.run(orchestrator.run())
         except BaseException as exc:
-            _leave_partial_report(orchestrator, case_id, log_dir, started_at, exc)
+            _leave_partial_report(orchestrator, case_id, log_dir, exc)
             raise
 
     try:
@@ -434,8 +450,10 @@ def investigate(
 
     if not result.success:
         # A run that stopped at its token budget names that as the reason.
-        _leave_partial_report(orchestrator, case_id, log_dir, started_at, result.budget_stop)
+        _leave_partial_report(orchestrator, case_id, log_dir, result.budget_stop)
         raise SystemExit(1)
+
+    _echo_finalized_report(case_id, log_dir, orchestrator.report_run_id)
 
 
 @cli.command()

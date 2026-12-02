@@ -13,11 +13,12 @@ import asyncio
 import contextlib
 import json
 import logging
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from mulder.db import CaseDB
 from mulder.orchestrator.budget import TokenBudget, TokenBudgetReached
 from mulder.orchestrator.display import InvestigationDashboard
 from mulder.orchestrator.errors import FATAL_ERRORS
@@ -25,7 +26,6 @@ from mulder.orchestrator.evidence import EvidenceContext, ServerBridge
 from mulder.orchestrator.fallback import not_completed
 from mulder.orchestrator.gates import (
     GateResult,
-    report_written,
     validate_catalog,
     validate_cross_system,
     validate_extraction,
@@ -60,6 +60,7 @@ from mulder.patterns import (
     case_extract_dir,
     resolve_db_dir,
 )
+from mulder.report.provenance import RUN_ID_ENV, UNATTEMPTED, run_report_written
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,8 @@ class Orchestrator:
         self._parallel_extractions = max(1, parallel_extractions)
         self._phase_counter = 0
         self._total_phases = 0
-        self._phase_started_at = 0.0
+        self.report_run_id = uuid4().hex
+        self.env[RUN_ID_ENV] = self.report_run_id
         self._case_briefing: str = ""
         self._proxy_config = proxy_config
         self._proxy: ProxyManager | None = None
@@ -229,6 +231,14 @@ class Orchestrator:
         result = self.result = InvestigationResult()
         self._total_phases = 5
         self._phase_counter = 0
+
+        self.report_run_id = uuid4().hex
+        self.env[RUN_ID_ENV] = self.report_run_id
+        if (self._db_dir / f"{self._case_id}.db").is_file():
+            with CaseDB.open(self._case_id, self._db_dir) as db:
+                db.record_report_attempt(
+                    self.report_run_id, self.report_run_id, "skipped", UNATTEMPTED
+                )
 
         self._start_proxy_if_needed()
         self._running = True
@@ -478,9 +488,7 @@ class Orchestrator:
         except TokenBudgetReached as exc:
             # A session that finalized the report and then ran out of turns
             # or context has done the job: only its continuation was refused.
-            written = report_written(
-                self._db_dir / f"{self._case_id}.report.md", self._phase_started_at
-            )
+            written = run_report_written(self._case_id, self._db_dir, self.report_run_id)
             if written:
                 self.dashboard.log_info(f"Token budget reached: {exc}; the report is finalized")
             else:
@@ -648,7 +656,6 @@ class Orchestrator:
         model = self.model_config.resolve(phase.name, phase.single_role)
         accumulated_turns = 0
         last_result: PhaseResult | None = None
-        self._phase_started_at = time.time()
         self.current_phase = phase.name
 
         self._phase_counter += 1
@@ -1048,9 +1055,8 @@ class Orchestrator:
         if phase.name == "report":
             return validate_report(
                 phase_result.tool_names,
-                report_path=self._db_dir / f"{self._case_id}.report.md",
+                written=run_report_written(self._case_id, self._db_dir, self.report_run_id),
                 readiness=self._server.get_readiness(),
-                started_at=self._phase_started_at,
             )
 
         return None

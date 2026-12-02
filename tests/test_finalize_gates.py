@@ -11,11 +11,16 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+from click.testing import CliRunner
+
 import mulder.server.tools.findings  # noqa: F401 ensure tools are registered
 import mulder.server.tools.review  # noqa: F401
 from mulder.audit import AuditLog
+from mulder.cli import cli
 from mulder.db import CaseDB
 from mulder.models import AuditSummary, CaseMetadataRow, Finding, SourceRow
+from mulder.report.provenance import RUN_ID_ENV, run_report_written
 from mulder.server.app import _tool_dispatch_sync
 from mulder.server.tools.findings import _evaluate_finalize_gates
 
@@ -384,12 +389,12 @@ def _mock_ctx(
     """Build a mock ServerContext backed by a real CaseDB and AuditLog."""
     db = CaseDB.create(case_id="test-case", evidence_root="/evidence", db_dir=tmp_path)
 
-    if narrative:
-        db.set_narrative(narrative)
-
     if findings:
         for f in findings:
             db.insert_finding(f)
+
+    if narrative:
+        db.set_narrative(narrative)
 
     if sources:
         for src in sources:
@@ -401,7 +406,7 @@ def _mock_ctx(
                 line_count=src.line_count,
             )
 
-    audit = AuditLog(tmp_path / "test.audit.jsonl")
+    audit = AuditLog(tmp_path / "test-case.audit.jsonl")
     if audit_tool_calls:
         for tc_id, tool_name in audit_tool_calls:
             audit.log_tool_call(tc_id, tool_name, {}, "sha256:x", duration_ms=10)
@@ -685,3 +690,171 @@ class TestFinalizeReportGateBlocking:
             assert "timestamp_coverage" in str(result["error_message"])
         finally:
             db.close()
+
+
+@pytest.fixture
+def report_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    findings = [
+        _make_finding(f"f_{i:03}", title=title, sources=["src_a"])
+        for i, title in enumerate(("Data staging", "Second finding", "Third finding"), 1)
+    ]
+    ctx, db = _mock_ctx(
+        tmp_path,
+        findings=findings,
+        sources=[_make_source("src_a", 10)],
+        audit_tool_calls=[
+            ("tc_ev", "audit_evidence_coverage"),
+            ("tc_tc", "audit_tool_coverage"),
+        ],
+    )
+    monkeypatch.setenv(RUN_ID_ENV, "report-run")
+    with (
+        db,
+        patch("mulder.server.tools.findings.get_ctx", return_value=ctx),
+        patch("mulder.server.tools.findings.get_job_store", side_effect=RuntimeError),
+    ):
+        yield ctx, db
+
+
+def _offline(directory: Path) -> tuple[str, str, str]:
+    result = CliRunner().invoke(
+        cli, ["report", "test-case", "--db-dir", str(directory)], catch_exceptions=False
+    )
+    assert result.exit_code == 0
+    paths = {}
+    for line in result.output.splitlines():
+        if line.strip().startswith(("Markdown:", "HTML:")):
+            name, path = line.split(":", 1)
+            paths[name.strip()] = Path(path.strip())
+    return result.output, paths["Markdown"].read_text(), paths["HTML"].read_text()
+
+
+def test_finalization_retry_reopen_staleness_and_preservation(
+    tmp_path: Path, report_case: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, db = report_case
+    finalize = _tool_dispatch_sync["finalize_report"]
+    legacy_md = tmp_path / "test-case.report.md"
+    legacy_html = tmp_path / "test-case.report.html"
+    legacy_md.write_text("An old report with a fresh mtime.")
+    legacy_html.write_text("Old HTML")
+    assert not run_report_written("test-case", tmp_path, "report-run")
+
+    db.set_narrative("")
+    assert finalize()["status"] == "blocked"
+    for text in _offline(tmp_path):
+        assert "Finalization refused" in text and "narrative_submitted" in text
+
+    submit = _tool_dispatch_sync["submit_narrative"]
+    submit(narrative="Data staging has {{finding.f_001.confidence}} confidence.")
+    first = finalize()
+    assert first["status"] == "success", first
+    assert "embeds raw evidence excerpts" in first["html_disclosure"]
+    paths = [Path(first[key]) for key in ("report_path", "html_report_path")]
+    originals = [path.read_bytes() for path in paths]
+    assert all(b"has confirmed confidence" in content for content in originals)
+
+    for text in _offline(tmp_path):
+        assert "was successfully finalized" in text
+        assert "offline rendering, without finalization" in text
+    ctx.audit.log_tool_call("tc_new", "search", {}, "sha256:x")
+    assert run_report_written("test-case", tmp_path, "report-run")  # valid append
+    assert not run_report_written("test-case", tmp_path, "different-run")
+
+    monkeypatch.setenv(RUN_ID_ENV, "different-run")
+    with patch(
+        "mulder.report.case_report.ReportRenderer._render_markdown",
+        side_effect=OSError("disk full"),
+    ):
+        assert finalize()["status"] == "error"
+    for text in _offline(tmp_path):
+        assert "Finalization failed. disk full" in text
+        assert "was successfully finalized" in text
+
+    db.update_finding("f_001", confidence="inference", severity="medium")
+    assert not run_report_written("test-case", tmp_path, "report-run")
+    for text in _offline(tmp_path):
+        assert "Prior finalization is stale" in text
+    for text in _offline(tmp_path)[1:]:
+        assert "Findings changed after narrative submission" in text
+    assert "Findings changed" in str(finalize()["error_message"])
+
+    submit(narrative="Data staging has {{finding.f_001.confidence}} confidence.")
+    second = finalize()
+    assert second["status"] == "success", second
+    assert run_report_written("test-case", tmp_path, "different-run")
+    assert Path(second["report_path"]) != paths[0]
+    assert [path.read_bytes() for path in paths] == originals
+    assert legacy_md.read_text() == "An old report with a fresh mtime."
+    assert legacy_html.read_text() == "Old HTML"
+
+    Path(second["html_report_path"]).unlink()
+    assert not run_report_written("test-case", tmp_path, "different-run")
+    assert "original artifacts are missing or changed" in _offline(tmp_path)[0]
+
+
+def test_fresh_explicit_conflict_is_refused_and_impact_is_separate(
+    tmp_path: Path, report_case: Any
+) -> None:
+    _, db = report_case
+    db.update_finding("f_001", confidence="inference", severity="medium")
+    submit = _tool_dispatch_sync["submit_narrative"]
+    finalize = _tool_dispatch_sync["finalize_report"]
+
+    for contradiction in ("Finding f_001: confirmed/high", "Confirmed data staging."):
+        result = submit(narrative=f"## Key Findings\n\n{contradiction}")
+        assert "disagrees" in str(result["warnings"])
+        assert "disagrees" in str(finalize()["error_message"])
+        for text in _offline(tmp_path)[1:]:
+            assert "disagrees" in text
+
+    result = submit(
+        narrative=(
+            "Data staging was not confirmed.\n\n"
+            "> Confirmed data staging.\n\n"
+            "Finding f_001: inference/medium\n\n"
+            "Case-level impact is high because of the second finding."
+        )
+    )
+    assert "warnings" not in result
+    assert finalize()["status"] == "success"
+
+
+def test_legacy_reference_annotations_preserve_negative_search(
+    tmp_path: Path, report_case: Any
+) -> None:
+    ctx, db = report_case
+    audit = ctx.audit
+    audit.log_tool_call("tc_self", "submit_narrative", {}, "sha256:x")
+    audit.log_tool_call("tc_negative", "search", {"result_count": 0}, "sha256:x")
+    audit.log_tool_call("tc_failed", "search", {}, "sha256:x", status="error")
+    audit.log_tool_call("tc_unknown_batch", "run_parallel", {}, "sha256:x")
+    audit.log_tool_call(
+        "tc_mixed", "run_parallel", {}, "sha256:x", sub_calls=["tc_self", "tc_negative"]
+    )
+    refs = ["tc_self", "tc_negative", "tc_missing", "tc_failed", "tc_unknown_batch", "tc_mixed"]
+    db.update_finding("f_001", evidence_refs=refs)
+    _, md, html = _offline(tmp_path)
+    for text in (md, html):
+        assert "tc_self (Invalid: investigation bookkeeping call)" in text
+        assert "tc_missing (Unverifiable: call absent" in text
+        assert "tc_failed (Invalid: failed call)" in text
+        assert "tc_unknown_batch (Unverifiable: batch children unavailable)" in text
+        assert "tc_negative" in text and "tc_negative (" not in text
+        assert "tc_mixed" in text and "tc_mixed (" not in text
+    assert {f.finding_id: f for f in db.get_findings()}["f_001"].evidence_refs == refs
+
+
+def test_audit_rewrite_and_interrupted_attempt_are_visible(
+    tmp_path: Path, report_case: Any
+) -> None:
+    _, db = report_case
+    result = _tool_dispatch_sync["finalize_report"]()
+    assert result["status"] == "success", result
+    audit_path = tmp_path / "test-case.audit.jsonl"
+    audit_path.write_bytes(audit_path.read_bytes().replace(b"tc_ev", b"tc_xy", 1))
+    db.record_report_attempt("interrupted", "new-run", "running")
+    assert not run_report_written("test-case", tmp_path, "report-run")
+    for text in _offline(tmp_path):
+        assert "no recorded completion (possibly interrupted)" in text
+        assert "Prior finalization is stale" in text

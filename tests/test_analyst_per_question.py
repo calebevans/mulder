@@ -602,8 +602,9 @@ class TestReport:
 
         assert result.get("finding_count") == 3, result  # finalized, not blocked
         label = f'extraction analyst, system "{SYSTEM}", question: "{QUESTIONS[0]}"'
-        assert f"- `{label}` (recorded " in (db_dir / f"{CASE}.report.md").read_text("utf-8")
-        assert label.replace('"', "&#34;") in (db_dir / f"{CASE}.report.html").read_text("utf-8")
+        assert f"- `{label}` (recorded " in Path(str(result["report_path"])).read_text("utf-8")
+        html = Path(str(result["html_report_path"])).read_text("utf-8")
+        assert label.replace('"', "&#34;") in html
 
 
 class TestRunSummary:

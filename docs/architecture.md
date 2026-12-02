@@ -883,7 +883,21 @@ IOC export (STIX 2.1, CSV) and ATT&CK Navigator layer generation are separate CL
 
 It renders through `write_case_report` (`report/case_report.py`), the function behind `mulder report`, with no gates. It passes an `incomplete` notice that both templates show as a banner: the phase the run stopped in, why, and the phases and systems not completed. The orchestrator records those as it goes (`Orchestrator.result`, `current_phase`, `systems_done`). After a failed gate the reason also quotes the last session's query error, if it had one (`SessionExecutor.last_query_error`), because a gate names only the symptom of a rejected request.
 
-Nothing is written when the Markdown report's modification time shows it was finalized during this run (`gates.report_written`, the test the report gate uses), when there is no case database, or when it holds no source and no finding. A report an earlier run left is kept unless it is itself a partial one, which is recognised by the banner at its fixed place under the title: the partial report then goes to `<case_id>.partial.report.md` and `.html`, and a fourth banner line names the report that was kept. The notice can carry system names taken from evidence file names and provider error bodies, so each line is flattened to bounded printable text, the systems list is capped at ten names plus a count, and the HTML template escapes it.
+The report gate and fallback verify the same durable success record. The case
+database tracks finalization attempts by investigation run, the saved case
+revision, the audited log prefix, and the hashes of emitted artifacts. A
+finalization for an earlier run or revision cannot satisfy this run's gate.
+The fallback exports only when there is a database with at least one source
+or finding and no matching finalization for the run. Each finalization,
+partial export, and offline export uses a separate directory, so previous
+reports remain available. Offline rendering reports the observed lifecycle
+without performing finalization.
+
+Narratives record the findings revision at submission. The renderer uses
+structured finding values for status placeholders and flags stale prose.
+Deterministic checks cover explicit finding status declarations. Free-form
+claims and case-level impact still require review. The self-contained HTML
+includes raw evidence excerpts and should be handled as evidence.
 
 ## Investigation Quality
 

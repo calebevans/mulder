@@ -490,8 +490,6 @@ class _Run:
             systems = [{"name": name} for name in self.systems]
             text = json.dumps({"case_id": CASE, "evidence_root": "/evidence", "systems": systems})
         elif role == "report":
-            # What a report session that gets through ``finalize_report`` leaves.
-            (self.orch._db_dir / f"{CASE}.report.md").write_text("# Report")
             text = "done"
         elif kind == "planner":
             task = {"tool": _PLAN_TOOL[phase], "args": {}, "purpose": "test"}
@@ -522,6 +520,10 @@ class _Run:
         with (
             patch("mulder.orchestrator.session.query", self.query),
             patch.object(self.orch, "_validate_phase", side_effect=self.gate),
+            patch(
+                "mulder.orchestrator.runner.run_report_written",
+                side_effect=lambda *_: "report" in self.sessions,
+            ),
             patch.object(self.orch, "_start_proxy_if_needed"),
             patch.object(self.orch._log_tailer, "start"),
             patch.object(self.orch._server, "build_consistency_report", return_value=""),

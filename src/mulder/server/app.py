@@ -496,6 +496,11 @@ def _build_context(case_id: str, db: CaseDB) -> ServerContext:
     """Build a ServerContext from a CaseDB."""
     global _ctx  # noqa: PLW0603
 
+    from mulder.report.provenance import RUN_ID_ENV, UNATTEMPTED
+
+    run_id = os.environ.get(RUN_ID_ENV, "")
+    if run_id:
+        db.record_report_attempt(run_id, run_id, "skipped", UNATTEMPTED)
     cfg = get_cfg()
     correlator = Correlator(db=db)
     audit = AuditLog(cfg.db_dir / f"{case_id}.audit.jsonl")
@@ -684,7 +689,7 @@ def create_case(
 
     if db_file.exists():
         db_file.unlink()
-        for suffix in (".audit.jsonl", ".report.md", ".plaso"):
+        for suffix in (".audit.jsonl", ".plaso"):
             sidecar = cfg.db_dir / f"{case_id}{suffix}"
             if sidecar.exists():
                 sidecar.unlink()

@@ -469,55 +469,18 @@ def validate_narrative(
     )
 
 
-def report_written(report_path: Path, since: float) -> bool:
-    """Return True when the Markdown report was written at or after *since*.
-
-    ``finalize_report`` writes it only after every readiness gate passes, so
-    a report this fresh is a finalized one.
-
-    Args:
-        report_path: ``<db_dir>/<case_id>.report.md``.
-        since: A ``time.time()`` value; an older report is a leftover.
-
-    Returns:
-        True if the file exists and is not older than *since*.
-    """
-    # 1s slack for filesystems with whole-second mtimes.
-    return report_path.is_file() and report_path.stat().st_mtime >= since - 1.0
-
-
 def validate_report(
     tool_names: list[str],
-    report_path: Path,
+    written: bool,
     readiness: dict[str, Any] | None = None,
-    started_at: float = 0.0,
 ) -> GateResult:
-    """Validate that the report phase actually produced a report.
-
-    ``finalize_report`` refuses (``status: blocked``) when its readiness
-    gates fail and writes nothing, so having been *called* proves nothing.
-    The Markdown report is written only after every readiness gate passes,
-    which makes its presence the exact success signal.
-
-    Args:
-        tool_names: MCP tool short names invoked during the report phase.
-        report_path: Where ``finalize_report`` writes the Markdown report
-            (``<db_dir>/<case_id>.report.md``).
-        readiness: Output of ``check_finalize_readiness``; its failing
-            gates are surfaced in the gap so a retry knows what to fix.
-        started_at: Phase start (``time.time()``); a report older than
-            this is a leftover from an earlier run, not this phase's.
-
-    Returns:
-        GateResult indicating whether the report exists.
-    """
-    written = report_written(report_path, started_at)
+    """Validate a durable successful finalization for this run and case revision."""
     invoked = "finalize_report" in tool_names
 
     if written:
-        detail = f"report written to {report_path}"
+        detail = "A recorded finalization matches this run, case revision and artifacts"
     elif invoked:
-        detail = f"finalize_report was called but no report exists at {report_path}"
+        detail = "No successful finalization matches this run, case revision and artifacts"
     else:
         detail = "finalize_report was never invoked"
     checks = [GateCheck(name="report_written", passed=written, detail=detail)]
@@ -537,6 +500,6 @@ def validate_report(
             else "Call check_finalize_readiness, fix what it reports, "
             "then call finalize_report again."
         )
-        gaps.append(f"finalize_report was called but refused, so no report was written. {fix}")
+        gaps.append(f"finalize_report was called without a verified current report. {fix}")
 
     return GateResult(passed=written, phase_name="report", checks=checks, gaps=gaps)

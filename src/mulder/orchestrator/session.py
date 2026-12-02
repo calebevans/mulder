@@ -39,6 +39,7 @@ from mulder.orchestrator.errors import (
 from mulder.orchestrator.models import ModelConfig
 from mulder.orchestrator.proxy import ModelSettings, is_proxy_model
 from mulder.orchestrator.types import EffortLevel, PhaseResult, extract_json_from_text
+from mulder.report.provenance import RUN_ID_ENV
 from mulder.server.tool_access import ALL_ROLES, ALLOWED_TOOLS_ENV, get_tools_for_role
 
 logger = logging.getLogger(__name__)
@@ -624,6 +625,7 @@ class SessionExecutor:
                     "env": {
                         **(servers["mulder"].get("env") or {}),
                         ALLOWED_TOOLS_ENV: ",".join(allowed_tools),
+                        **({RUN_ID_ENV: self._env[RUN_ID_ENV]} if RUN_ID_ENV in self._env else {}),
                     },
                 }
         return {
