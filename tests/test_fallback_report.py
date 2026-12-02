@@ -138,7 +138,7 @@ class TestSharedWriter:
         assert written.html is not None
         for text in (written.markdown.read_text(), written.html.read_text()):
             assert "Historical audit records prior finalization" in text
-            assert "its snapshot and artifacts are unverified" in text
+            assert "Its snapshot and artifacts are unverified" in text
         with CaseDB(tmp_path / f"{CASE}.db") as db:
             assert db.latest_report_attempt() is None
 

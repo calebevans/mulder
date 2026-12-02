@@ -841,8 +841,8 @@ def finalize_report() -> dict[str, object]:
             duration_ms=elapsed,
         )
     except OSError:
-        logger.warning("Finalization completed; could not append to audit log", exc_info=True)
-        result["audit_warning"] = "Finalization was recorded in the case DB; audit append failed."
+        logger.warning("Finalization completed, but the audit append failed", exc_info=True)
+        result["audit_warning"] = "The case DB records finalization. The audit append failed."
     return result
 
 

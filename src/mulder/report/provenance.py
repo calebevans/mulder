@@ -125,7 +125,7 @@ def report_provenance(
         for row in audit.tool_call_entries()
     ):
         notice.append(
-            "Historical audit records prior finalization; its snapshot and artifacts "
+            "Historical audit records prior finalization. Its snapshot and artifacts "
             "are unverified."
         )
     elif latest is None:

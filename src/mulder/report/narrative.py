@@ -58,8 +58,8 @@ def narrative_issues(
                 target.severity,
             ):
                 issues.append(
-                    f"Finding {target.finding_id} is {target.confidence}/{target.severity}; "
-                    "its explicit narrative declaration disagrees."
+                    f"Finding {target.finding_id} is {target.confidence}/{target.severity}. "
+                    "Its explicit narrative declaration disagrees."
                 )
         confidence, _, title = line.casefold().partition(" ")
         if confidence == "confirmed":
@@ -67,8 +67,8 @@ def narrative_issues(
             matches = by_title.get(title, []) or by_title.get(title.removesuffix("."), [])
             if len(matches) == 1 and matches[0].confidence != confidence:
                 issues.append(
-                    f"Finding {matches[0].finding_id} is {matches[0].confidence}; "
-                    "its standalone narrative confidence statement disagrees."
+                    f"Finding {matches[0].finding_id} is {matches[0].confidence}. "
+                    "Its standalone narrative confidence statement disagrees."
                 )
         for finding_id, _ in _PLACEHOLDER.findall(line):
             if finding_id.casefold() not in by_id:
