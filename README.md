@@ -75,7 +75,7 @@ On first run mulder creates a working directory at `~/.mulder/workspace` (overri
 
 ### Run with Docker
 
-With Docker running, export `ANTHROPIC_API_KEY` in your shell for this investigation. Replace `/absolute/evidence` with an existing host directory. Use a dedicated case directory that does not overlap the evidence directory. The full image's entrypoint adjusts case directory ownership and permissions. Use Docker Engine with support for `bind-recursive=disabled`, which excludes nested evidence mounts.
+With Docker running, export `ANTHROPIC_API_KEY` in your shell for this investigation. Replace `/absolute/evidence` with an existing host directory. Use a dedicated case directory that does not overlap the evidence directory. The mount template supports spaces in both paths. Use paths without commas or double quotes. The full image's entrypoint adjusts case directory ownership and permissions. Use Docker Engine with support for `bind-recursive=disabled`, which excludes nested evidence mounts.
 
 ```bash
 mkdir -p "$HOME/mulder-cases"

@@ -78,7 +78,7 @@ The full container bundles the forensic toolchain. A native install starts with 
 
 ### Container Install
 
-- **Docker or Podman** installed and running. All commands below use `docker`, but `podman` works as a drop-in replacement.
+- **Docker Engine** installed and running with support for `bind-recursive=disabled`. The container launch examples use Docker's bind-mount syntax.
 - A dedicated host directory if you want to persist case output from `/home/mulder/.mulder/cases`.
 
 Nothing else. The image ships every tool and data set a native install obtains through
@@ -247,7 +247,7 @@ Use these command and argument fields in your MCP client. For clients that use `
 }
 ```
 
-Replace each example mount path within its argument string. JSON preserves spaces inside the argument. The `-i` flag keeps stdin open for requests. Leave out `-t` so stdout carries the JSON-RPC stream without terminal processing. Startup diagnostics go to stderr and the server writes `mulder.log` in the case directory. GUI clients may need the absolute path to Docker or to the native executable because their `PATH` can differ from your shell.
+Replace the evidence and case paths within their respective mount strings. Keep each full mount string as one JSON argument. The template supports spaces in either path. Use paths without commas or double quotes because Docker parses the mount string as CSV. The `-i` flag keeps stdin open for requests. Leave out `-t` so stdout carries the JSON-RPC stream without terminal processing. Startup diagnostics go to stderr and the server writes `mulder.log` in the case directory. GUI clients may need the absolute path to Docker or to the native executable because their `PATH` can differ from your shell.
 
 #### Native launcher
 
@@ -316,7 +316,7 @@ docker pull ghcr.io/calebevans/mulder:1.6.2
 | `/evidence` | Evidence directory, read-only with nested mounts excluded |
 | `/home/mulder/.mulder/cases` | Dedicated writable directory for case databases, logs and reports, persisted across `--rm` runs |
 
-Use existing absolute paths on the Docker daemon host. The evidence and case directories must not overlap, including through symlinks. Create a dedicated case directory with `mkdir -p "$HOME/mulder-cases"`. The evidence bind uses `readonly,bind-recursive=disabled`, matching the planned Registry launcher. Docker excludes nested filesystems from this mount. To analyze evidence from one of those filesystems, mount its directory directly as the evidence source or stage the relevant files in the evidence directory. Use a Docker Engine that supports the flag. A plain `-v …:/evidence:ro` can expose nested mounts, which can remain writable on Linux kernels older than 5.12. See [Docker’s recursive mount behavior](https://docs.docker.com/engine/storage/bind-mounts/#recursive-mounts).
+Use existing absolute paths on the Docker daemon host. The evidence and case directories must not overlap, including through symlinks. In these mount templates, both paths can contain spaces. Use paths without commas or double quotes. Create a dedicated case directory with `mkdir -p "$HOME/mulder-cases"`. The evidence bind uses `readonly,bind-recursive=disabled`, matching the planned Registry launcher. Docker excludes nested filesystems from this mount. To analyze evidence from one of those filesystems, mount its directory directly as the evidence source or stage the relevant files in the evidence directory. Use a Docker Engine that supports the flag. A plain `-v …:/evidence:ro` can expose nested mounts, which can remain writable on Linux kernels older than 5.12. See [Docker’s recursive mount behavior](https://docs.docker.com/engine/storage/bind-mounts/#recursive-mounts).
 
 The full image starts its entrypoint as root, attempts recursive ownership and permission changes on the case mount (including removal of group and other write bits), then runs Mulder as the `mulder` user. Depending on host user mappings, managing those case files from the host can require the mapped owner or an administrator. Startup can use the writable container filesystem alone. Mount evidence to work on host files and mount the case directory to keep case state after the container exits.
 
