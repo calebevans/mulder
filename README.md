@@ -90,7 +90,7 @@ See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-
 
 ### Use as an MCP server
 
-Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.3 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#pending-mcp-only-image) is pending.
+Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.3 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#mcp-only-image) provides a smaller stdio launcher.
 
 ### Case Briefing (Optional)
 

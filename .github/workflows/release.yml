@@ -11,7 +11,7 @@ on:
         type: string
 
       publish_mcp:
-        description: Publish the approved MCP image. Dispatch from the same release tag.
+        description: Rebuild the MCP image instead of the full image.
         default: false
         type: boolean
 
@@ -74,19 +74,21 @@ jobs:
           if tag != f"v{version}":
               raise SystemExit(f"Tag {tag} does not match package version {version}")
           sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          variants = [{"target": "runtime", "suffix": "", "cache": "container"}]
-          if os.environ["PUBLISH_MCP"] == "true":
-              if (
-                  os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
-                  or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"
-                  or os.environ["GITHUB_SHA"] != sha
-              ):
-                  raise SystemExit(
-                      f"Dispatch the MCP release from --ref {tag} at the verified commit {sha}"
-                  )
-              variants = [{
-                  "target": "mcp-runtime", "suffix": "-mcp", "cache": "container-mcp",
-              }]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          if (
+              event not in {"release", "workflow_dispatch"}
+              or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"
+              or os.environ["GITHUB_SHA"] != sha
+          ):
+              raise SystemExit(
+                  f"Expected a release or dispatch from refs/tags/{tag} at {sha}"
+              )
+          full = {"target": "runtime", "suffix": "", "cache": "container"}
+          lean = {"target": "mcp-runtime", "suffix": "-mcp", "cache": "container-mcp"}
+          if event == "release":
+              variants = [full, lean]
+          else:
+              variants = [lean if os.environ["PUBLISH_MCP"] == "true" else full]
           builds = [
               {**variant, "arch": arch, "runner": runner}
               for variant in variants
