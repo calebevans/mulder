@@ -170,7 +170,7 @@ def test_alias_promotion(
     job = workflow["publish"]
     assert job["concurrency"] == {
         "group": "oci-aliases-${{ github.repository }}${{ matrix.suffix }}",
-        "cancel-in-progress": False,
+        "queue": "max",
     }
     result = run_step(job, "Publish manifest", release_env)
     assert (result.returncode == 0) == accepted, result.stderr
