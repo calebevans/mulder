@@ -9,9 +9,8 @@ from pathlib import Path
 
 _NUMERIC_SUFFIX = re.compile(r"\.e(0[1-9]|[1-9][0-9])")
 _ALPHABETIC_SUFFIX = re.compile(r"\.[e-z][a-z]{2}")
-_EWF_SIGNATURE = b"EVF\x09\r\n\xff\x00"
+_EWF_HEADER_PREFIX = b"EVF\x09\r\n\xff\x00\x01"
 _FIRST_ALPHA_ORDINAL = 100
-_FIRST_F_ORDINAL = _FIRST_ALPHA_ORDINAL + 26**2
 
 
 def _segment_number(suffix: str) -> int | None:
@@ -36,7 +35,11 @@ def _has_segment_header(path: Path, number: int) -> bool:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             return False
         header = stream.read(11)
-    return header[:8] == _EWF_SIGNATURE and int.from_bytes(header[9:11], "little") == number
+    return (
+        len(header) == 11
+        and header[:9] == _EWF_HEADER_PREFIX
+        and int.from_bytes(header[9:11], "little") == number
+    )
 
 
 def is_ewf_rollover(path: Path) -> bool:
@@ -91,8 +94,8 @@ def discover_ewf_segments(anchor: Path) -> tuple[list[tuple[int, Path]], list[st
         try:
             if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
                 continue
-            # Beyond EZZ the naming range includes everyday extensions (e.g. TXT).
-            if number >= _FIRST_F_ORDINAL and not _has_segment_header(path, number):
+            # Alphabetic suffixes overlap everyday extensions such as ENV and ZIP.
+            if number >= _FIRST_ALPHA_ORDINAL and not _has_segment_header(path, number):
                 continue
         except OSError:
             discovery_failures.append(str(path))

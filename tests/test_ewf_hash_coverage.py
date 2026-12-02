@@ -111,11 +111,14 @@ def test_hash_gap_rollover_unreadable_and_duplicates_survive_retry(
     anchor, duplicate, unreadable, last_number, ea, fa = _segments(
         evidence, "image.E01", "image.e01", "image.E03", "image.E99", "image.eAa", "image.FAA"
     )
+    _segments(evidence, "image.ENV")
+    (unconfirmed,) = _segments(evidence, "image.EAB")
+    ea.write_bytes(b"EVF\x09\r\n\xff\x00\x01" + (100).to_bytes(2, "little"))
     fa.write_bytes(b"EVF\x09\r\n\xff\x00\x01" + (776).to_bytes(2, "little"))
     real_open = os.open
 
     def deny_read(path: Path, flags: int, mode: int = 0o777) -> int:
-        if path == unreadable:
+        if path in (unreadable, unconfirmed):
             raise PermissionError("simulated denied read")
         return real_open(path, flags, mode)
 
@@ -127,6 +130,7 @@ def test_hash_gap_rollover_unreadable_and_duplicates_survive_retry(
     (group,) = result["ewf_hash_coverage"]
     assert group["missing_ranges"] == [(2, 2), (4, 98), (101, 775)]
     assert group["duplicate_ordinals"] == [1]
+    assert group["discovery_failures"] == [str(unconfirmed)]
     assert group["hashed"] == 5
     assert group["observed"] == 6
     recorded = _recorded(db_dir)
@@ -145,6 +149,8 @@ def test_hash_gap_rollover_unreadable_and_duplicates_survive_retry(
         assert "Duplicate segment ordinals 1" in report
         assert "Hash failed for" in report
         assert str(unreadable) in report
+        assert "Segment discovery could not inspect" in report
+        assert str(unconfirmed) in report
 
 
 def test_existing_registry_does_not_get_new_ingestion_provenance(
