@@ -15,7 +15,7 @@ does not replace ARM64's cache.
 ## Publish a new release
 
 1. Merge the version-preparation PR and wait for CI to pass.
-2. Create and push the matching tag, such as `v1.6.3`. This starts the separate
+2. Create and push the matching tag, such as `v1.6.4`. This starts the separate
    PyPI workflow, including its configured environment approval.
 3. Publish the GitHub release for that tag. This starts the workflow for both
    containers.
@@ -35,8 +35,8 @@ Use the same tag in both arguments so the provenance identifies that release.
 The default dispatch rebuilds the full image.
 
 ```bash
-gh workflow run release.yml --repo calebevans/mulder --ref v1.6.3 -f tag=v1.6.3
-gh workflow run release.yml --repo calebevans/mulder --ref v1.6.3 -f tag=v1.6.3 -f publish_mcp=true
+gh workflow run release.yml --repo calebevans/mulder --ref v1.6.4 -f tag=v1.6.4
+gh workflow run release.yml --repo calebevans/mulder --ref v1.6.4 -f tag=v1.6.4 -f publish_mcp=true
 ```
 
 The second command rebuilds the lean image. Both commands use the workflow
@@ -44,7 +44,7 @@ and source from the verified tag. PyPI publishing runs separately from image
 recovery.
 
 If full-image recovery needs a workflow fix, merge the fix into `main` and
-dispatch the full rebuild with `--ref main -f tag=v1.6.3`. It uses the workflow
+dispatch the full rebuild with `--ref main -f tag=v1.6.4`. It uses the workflow
 from `main` and the source from the release tag. The lean image requires a
 tag-scoped run to preserve the provenance used by the Registry verifier.
 Application or Dockerfile fixes require a new release.
