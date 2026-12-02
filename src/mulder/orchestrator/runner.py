@@ -238,7 +238,7 @@ class Orchestrator:
             try:
                 with CaseDB.open(self._case_id, self._db_dir) as db:
                     db.record_report_attempt(
-                        self.report_run_id, self.report_run_id, "skipped", UNATTEMPTED
+                        self.report_run_id, self.report_run_id, "unattempted", UNATTEMPTED
                     )
             except Exception:
                 # Catalog still owns recovery of a database it cannot open.

@@ -103,7 +103,10 @@ def report_provenance(
             )
         else:
             detail = "".join(c if c.isprintable() else " " for c in latest["detail"])
-            notice.append(f"Finalization {status}. {' '.join(detail.split())[:700]}")
+            detail = " ".join(detail.split())[:700]
+            notice.append(
+                detail if status == "unattempted" else f"Finalization {status}. {detail}"
+            )
     if success:
         attempt = success["attempt_id"]
         if success["snapshot"] != snapshot or not _attempt_audit_matches(success, db):

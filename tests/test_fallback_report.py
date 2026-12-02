@@ -313,6 +313,26 @@ class TestWriteFallback:
             assert "extraction (1 of 2 systems: host-b)" in text
             assert "Suspicious process spinlock.exe" in text  # the saved finding
 
+    def test_unattempted_run_records_an_actual_skip_after_stopping(self, tmp_path: Path) -> None:
+        _make_case(tmp_path)
+        orch = _orchestrator(tmp_path)
+        with CaseDB.open(CASE, tmp_path) as db:
+            db.record_report_attempt(
+                orch.report_run_id,
+                orch.report_run_id,
+                "unattempted",
+                "No finalization call recorded for this investigation run.",
+            )
+        before = write_case_report(CASE, tmp_path)
+        assert "No finalization call recorded" in before.markdown.read_text()
+        assert "Finalization skipped" not in before.markdown.read_text()
+
+        written = write_fallback_report(orch, CASE, tmp_path, OutOfCreditError("quota"))
+        assert written is not None and written.html is not None
+        after = write_case_report(CASE, tmp_path)
+        for path in (written.markdown, written.html, after.markdown):
+            assert "Finalization skipped" in path.read_text()
+
     def test_token_usage_so_far_reaches_the_report(self, tmp_path: Path) -> None:
         """A completed run writes the usage sidecar before its report phase."""
         _make_case(tmp_path)

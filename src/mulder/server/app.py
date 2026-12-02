@@ -500,7 +500,7 @@ def _build_context(case_id: str, db: CaseDB) -> ServerContext:
 
     run_id = os.environ.get(RUN_ID_ENV, "")
     if run_id:
-        db.record_report_attempt(run_id, run_id, "skipped", UNATTEMPTED)
+        db.record_report_attempt(run_id, run_id, "unattempted", UNATTEMPTED)
     cfg = get_cfg()
     correlator = Correlator(db=db)
     audit = AuditLog(cfg.db_dir / f"{case_id}.audit.jsonl")

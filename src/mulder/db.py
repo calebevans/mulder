@@ -605,7 +605,7 @@ class CaseDB:
                 insert(report_attempts_t).values(
                     attempt_id=uuid4().hex,
                     run_id="",
-                    status="skipped",
+                    status="unattempted",
                     detail="No finalization call recorded since case creation.",
                 )
             )
