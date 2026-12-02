@@ -163,7 +163,8 @@ class Orchestrator:
         self._phase_counter = 0
         self._total_phases = 0
         self.report_run_id = uuid4().hex
-        self.env[RUN_ID_ENV] = self.report_run_id
+        if self._case_id:
+            self.env[RUN_ID_ENV] = self.report_run_id
         self._case_briefing: str = ""
         self._proxy_config = proxy_config
         self._proxy: ProxyManager | None = None
@@ -233,7 +234,8 @@ class Orchestrator:
         self._phase_counter = 0
 
         self.report_run_id = uuid4().hex
-        self.env[RUN_ID_ENV] = self.report_run_id
+        if self._case_id:
+            self.env[RUN_ID_ENV] = self.report_run_id
         if (self._db_dir / f"{self._case_id}.db").is_file():
             try:
                 with CaseDB.open(self._case_id, self._db_dir) as db:
