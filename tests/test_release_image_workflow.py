@@ -100,31 +100,48 @@ def run_step(job: dict[str, Any], name: str, cwd: Path) -> subprocess.CompletedP
 
 
 @pytest.mark.parametrize(
-    ("ref", "sha", "mcp", "accepted"),
+    ("event", "ref", "sha", "mcp", "targets"),
     [
-        (f"refs/tags/{TAG}", SHA, True, True),
-        ("refs/heads/main", SHA, True, False),
-        (f"refs/tags/{TAG}", "b" * 40, True, False),
-        ("refs/heads/main", "b" * 40, False, True),
+        ("release", f"refs/tags/{TAG}", SHA, False, ["runtime", "mcp-runtime"]),
+        ("release", "refs/heads/main", SHA, False, []),
+        ("release", f"refs/tags/{TAG}", "b" * 40, False, []),
+        ("workflow_dispatch", f"refs/tags/{TAG}", SHA, True, ["mcp-runtime"]),
+        ("workflow_dispatch", "refs/heads/main", SHA, True, []),
+        ("workflow_dispatch", f"refs/tags/{TAG}", "b" * 40, True, []),
+        ("workflow_dispatch", "refs/heads/main", "b" * 40, False, ["runtime"]),
+        ("workflow_dispatch", f"refs/tags/{TAG}", SHA, False, ["runtime"]),
+        ("workflow_dispatch", "refs/tags/v1.2.2", SHA, False, []),
     ],
 )
-def test_dispatch_identity(
+def test_release_identity_and_matrix(
     workflow: dict[str, Any],
     release_env: Path,
     monkeypatch: pytest.MonkeyPatch,
+    event: str,
     ref: str,
     sha: str,
     mcp: bool,
-    accepted: bool,
+    targets: list[str],
 ) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     monkeypatch.setenv("GITHUB_REF", ref)
     monkeypatch.setenv("GITHUB_SHA", sha)
     monkeypatch.setenv("PUBLISH_MCP", str(mcp).lower())
     result = run_step(workflow["source"], "Verify published tag and package version", release_env)
-    assert (result.returncode == 0) == accepted, result.stderr
+    assert (result.returncode == 0) == bool(targets), result.stderr
     output = release_env / "output"
-    if accepted:
-        assert ("mcp-runtime" if mcp else '"runtime"') in output.read_text()
+    if targets:
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert (values["tag"], values["sha"]) == (TAG, SHA)
+        variants = json.loads(values["variants"])["include"]
+        assert [(row["target"], row["suffix"]) for row in variants] == [
+            (target, "-mcp" if target == "mcp-runtime" else "") for target in targets
+        ]
+        assert json.loads(values["builds"])["include"] == [
+            {**variant, "arch": arch, "runner": runner}
+            for variant in variants
+            for arch, runner in (("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm"))
+        ]
     else:
         assert not output.exists()
         assert f"--ref {TAG}" in result.stderr

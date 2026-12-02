@@ -75,20 +75,21 @@ jobs:
               raise SystemExit(f"Tag {tag} does not match package version {version}")
           sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           event = os.environ["GITHUB_EVENT_NAME"]
-          if (
-              event not in {"release", "workflow_dispatch"}
-              or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"
-              or os.environ["GITHUB_SHA"] != sha
-          ):
-              raise SystemExit(
-                  f"Expected a release or dispatch from refs/tags/{tag} at {sha}"
-              )
+          ref = os.environ["GITHUB_REF"]
+          publish_mcp = os.environ["PUBLISH_MCP"] == "true"
           full = {"target": "runtime", "suffix": "", "cache": "container"}
           lean = {"target": "mcp-runtime", "suffix": "-mcp", "cache": "container-mcp"}
           if event == "release":
               variants = [full, lean]
+          elif event == "workflow_dispatch":
+              variants = [lean if publish_mcp else full]
           else:
-              variants = [lean if os.environ["PUBLISH_MCP"] == "true" else full]
+              raise SystemExit(f"Unexpected release event: {event}")
+          # Full-only recovery can use a workflow fix from main. The checkout
+          # and published image labels still use the verified release commit.
+          full_recovery = event == "workflow_dispatch" and not publish_mcp and ref == "refs/heads/main"
+          if not full_recovery and (ref != f"refs/tags/{tag}" or os.environ["GITHUB_SHA"] != sha):
+              raise SystemExit(f"Use --ref {tag} at the verified commit {sha}")
           builds = [
               {**variant, "arch": arch, "runner": runner}
               for variant in variants

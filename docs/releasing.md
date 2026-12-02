@@ -39,9 +39,15 @@ gh workflow run release.yml --repo calebevans/mulder --ref v1.6.3 -f tag=v1.6.3
 gh workflow run release.yml --repo calebevans/mulder --ref v1.6.3 -f tag=v1.6.3 -f publish_mcp=true
 ```
 
-The second command rebuilds the lean image. Dispatch uses the workflow and
-source from the verified tag. A workflow, Dockerfile, or application fix
-requires a new release. PyPI publishing runs separately from image recovery.
+The second command rebuilds the lean image. Both commands use the workflow
+and source from the verified tag. PyPI publishing runs separately from image
+recovery.
+
+If full-image recovery needs a workflow fix, merge the fix into `main` and
+dispatch the full rebuild with `--ref main -f tag=v1.6.3`. It uses the workflow
+from `main` and the source from the release tag. The lean image requires a
+tag-scoped run to preserve the provenance used by the Registry verifier.
+Application or Dockerfile fixes require a new release.
 
 Release notes remain on the GitHub release.
 
