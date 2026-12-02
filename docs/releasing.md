@@ -13,7 +13,7 @@ does not replace ARM64's cache.
 ## Publish a new release
 
 1. Merge the version-preparation PR and wait for CI to pass.
-2. Create and push the matching tag, such as `v1.6.2`. This starts the separate
+2. Create and push the matching tag, such as `v1.6.3`. This starts the separate
    PyPI workflow, including its configured environment approval.
 3. Publish the GitHub release for that tag. This starts the container workflow.
 
@@ -31,7 +31,7 @@ If recovery needs a workflow fix, first merge that fix into `main`, then use
 the updated workflow to rebuild the existing release:
 
 ```bash
-gh workflow run release.yml --repo calebevans/mulder --ref main -f tag=v1.6.2
+gh workflow run release.yml --repo calebevans/mulder --ref main -f tag=v1.6.3
 ```
 
 The dispatch uses the workflow from `main` and the application/Dockerfile from
@@ -55,8 +55,7 @@ digest are placeholders. The publication workflow uses the rendered artifact.
    GHCR package to `calebevans/mulder`. Enable GitHub immutable releases
    before publishing the stable release. Its tag must point to a commit on
    protected `main`, and its version must match `src/mulder/__init__.py`.
-   Repository release immutability is currently disabled, and existing
-   mutable releases do not qualify. [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+   [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
 2. After the lean producer workflow is present in the published release tag,
    dispatch it from that tag with lean publishing enabled:
 
