@@ -48,7 +48,7 @@ Each gate validates structural criteria (minimum sources indexed, findings submi
 
 ## Key Design Decisions
 
-**Tool controls in bundled agent sessions.** The orchestrator disables Claude Code built-ins and filters MCP tools by role. Tool-specific validations and case audit records provide application-level controls. Standalone MCP clients choose their own tool approvals and can call registered tools with the filesystem permissions of the server process. See the [Security Model](docs/architecture.md#security-model).
+**Tool controls in bundled agent sessions.** The orchestrator disables Claude Code built-ins and filters MCP tools by role. Tool-specific validations and case audit records provide application-level controls. Standalone MCP clients choose their own tool approvals and can call registered tools with the filesystem permissions of the server process. See the [Security Model](https://github.com/calebevans/mulder/blob/main/docs/architecture.md#security-model).
 
 **Anti-hallucination at the API boundary.** Every finding must cite `evidence_refs` that are real `tool_call_id` values from the append-only audit log. The MCP server validates these references at submission time and rejects findings that cite nonexistent tool calls. Timestamps are validated as ISO-8601 and auto-nullified when they appear fabricated. This is enforced architecturally, not by prompting.
 
@@ -75,22 +75,22 @@ On first run mulder creates a working directory at `~/.mulder/workspace` (overri
 
 ### Run with Docker
 
-With Docker running, export `ANTHROPIC_API_KEY` in your shell for this investigation. Replace `/absolute/evidence` with an existing host directory. Use a dedicated case directory because the full image's entrypoint adjusts its ownership and permissions.
+With Docker running, export `ANTHROPIC_API_KEY` in your shell for this investigation. Replace `/absolute/evidence` with an existing host directory. Use a dedicated case directory that does not overlap the evidence directory. The full image's entrypoint adjusts case directory ownership and permissions. Use Docker Engine with support for `bind-recursive=disabled`, which excludes nested evidence mounts.
 
 ```bash
 mkdir -p "$HOME/mulder-cases"
 docker run --rm -i \
-  -v "/absolute/evidence:/evidence:ro" \
-  -v "$HOME/mulder-cases:/home/mulder/.mulder/cases" \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e ANTHROPIC_API_KEY \
   ghcr.io/calebevans/mulder:1.6.2 mulder investigate /evidence my-case-id
 ```
 
-See the [Usage Guide](docs/usage-guide.md#running-a-container) for Vertex AI, Bedrock, and disk operations that need FUSE.
+See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#running-a-container) for Vertex AI, Bedrock, and disk operations that need FUSE.
 
 ### Use as an MCP server
 
-Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.2 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](docs/usage-guide.md#pending-mcp-only-image) is pending.
+Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.2 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#pending-mcp-only-image) is pending.
 
 ### Case Briefing (Optional)
 

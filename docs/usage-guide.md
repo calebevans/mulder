@@ -218,12 +218,12 @@ The container sets `MULDER_CWD=/mulder-investigation`, so its workspace is uncha
 
 #### Published Docker launcher
 
-Install and start Docker. Use the published **full** image, `ghcr.io/calebevans/mulder:1.6.2`, with the explicit command `mulder serve`. For the first case, use the directories created [below](#open-your-first-case). For your own evidence, use existing absolute host paths reachable by the Docker daemon. Use a dedicated cases directory as described in [Volume Mounts](#volume-mounts).
+Install and start Docker Engine with support for `bind-recursive=disabled`. Use the published **full** image, `ghcr.io/calebevans/mulder:1.6.2`, with the explicit command `mulder serve`. For the first case, use the directories created [below](#open-your-first-case). For your own evidence, use existing, non-overlapping absolute host paths reachable by the Docker daemon. See [Volume Mounts](#volume-mounts) for evidence and case directory requirements.
 
 ```bash
 docker run --rm -i \
-  -v "/absolute/evidence:/evidence:ro" \
-  -v "/absolute/cases:/home/mulder/.mulder/cases" \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases" \
   ghcr.io/calebevans/mulder:1.6.2 mulder serve
 ```
 
@@ -237,8 +237,8 @@ Use these command and argument fields in your MCP client. For clients that use `
       "command": "docker",
       "args": [
         "run", "--rm", "-i",
-        "-v", "/absolute/evidence:/evidence:ro",
-        "-v", "/absolute/cases:/home/mulder/.mulder/cases",
+        "--mount", "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled",
+        "--mount", "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases",
         "ghcr.io/calebevans/mulder:1.6.2",
         "mulder", "serve"
       ]
@@ -251,7 +251,7 @@ Replace each example mount path within its argument string. JSON preserves space
 
 #### Native launcher
 
-With Python 3.11 or newer, install the base package using `pipx install mulder-dfir==1.6.2`. Alternatively, run `uvx --from mulder-dfir==1.6.2 mulder serve` with uv installed. Choose a writable case directory with `MULDER_DB_DIR` or `serve --db-dir`. Keep it separate from evidence. For example, configure the native launcher in your client as follows:
+With Python 3.11 or newer, install the base package using `pipx install mulder-dfir==1.6.2`. Alternatively, run `uvx --from mulder-dfir==1.6.2 mulder serve` with uv installed. Choose a writable case directory with `MULDER_DB_DIR` or `serve --db-dir`. Keep the case and evidence directories separate and non-overlapping. For example, configure the native launcher in your client as follows:
 
 ```json
 {
@@ -293,7 +293,7 @@ If a repeat scan returns `case_exists`, open the existing case or use a fresh ca
 
 #### Pending MCP-only image
 
-The planned `ghcr.io/calebevans/mulder-mcp` image defaults to stdio. Once a release tag is published, its Docker launcher will use the same `--rm -i` and mount arguments and end at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`. Use the published full-image launcher for the walkthrough today.
+The planned `ghcr.io/calebevans/mulder-mcp` image defaults to stdio. Once a release tag is published, its Docker launcher will use the same `--rm -i` and [bind mounts](#volume-mounts) as the Registry launch and the full-image examples above, with read-only evidence and nested evidence mounts excluded. The default launch ends at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`. Use the published full-image launcher for the walkthrough today.
 
 #### Client permissions
 
@@ -313,10 +313,12 @@ docker pull ghcr.io/calebevans/mulder:1.6.2
 
 | Container path | Host mount |
 |----------------|------------|
-| `/evidence` | Evidence directory, read-only (`:ro`) |
+| `/evidence` | Evidence directory, read-only with nested mounts excluded |
 | `/home/mulder/.mulder/cases` | Dedicated writable directory for case databases, logs and reports, persisted across `--rm` runs |
 
-Create the host directory with `mkdir -p "$HOME/mulder-cases"`. The full image starts its entrypoint as root, attempts recursive ownership and permission changes on the case mount (including removal of group and other write bits), then runs Mulder as the `mulder` user. Depending on host user mappings, managing those case files from the host can require the mapped owner or an administrator. Use an existing absolute host evidence path in place of `/absolute/evidence`. Startup can use the writable container filesystem alone. Mount evidence to work on host files and mount the case directory to keep case state after the container exits.
+Use existing absolute paths on the Docker daemon host. The evidence and case directories must not overlap, including through symlinks. Create a dedicated case directory with `mkdir -p "$HOME/mulder-cases"`. The evidence bind uses `readonly,bind-recursive=disabled`, matching the planned Registry launcher. Docker excludes nested filesystems from this mount. To analyze evidence from one of those filesystems, mount its directory directly as the evidence source or stage the relevant files in the evidence directory. Use a Docker Engine that supports the flag. A plain `-v …:/evidence:ro` can expose nested mounts, which can remain writable on Linux kernels older than 5.12. See [Docker’s recursive mount behavior](https://docs.docker.com/engine/storage/bind-mounts/#recursive-mounts).
+
+The full image starts its entrypoint as root, attempts recursive ownership and permission changes on the case mount (including removal of group and other write bits), then runs Mulder as the `mulder` user. Depending on host user mappings, managing those case files from the host can require the mapped owner or an administrator. Startup can use the writable container filesystem alone. Mount evidence to work on host files and mount the case directory to keep case state after the container exits.
 
 ### FUSE for Disk Operations
 
@@ -333,8 +335,8 @@ Export `ANTHROPIC_API_KEY` in the host shell before starting the investigation. 
 
 ```bash
 docker run --rm -i \
-  -v "/absolute/evidence:/evidence:ro" \
-  -v "$HOME/mulder-cases:/home/mulder/.mulder/cases" \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e ANTHROPIC_API_KEY \
   ghcr.io/calebevans/mulder:1.6.2 mulder investigate /evidence my-case-id
 ```
@@ -345,8 +347,8 @@ To route requests through Vertex AI, mount your GCP credentials file into the co
 
 ```bash
 docker run --rm -i \
-  -v "/absolute/evidence:/evidence:ro" \
-  -v "$HOME/mulder-cases:/home/mulder/.mulder/cases" \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e CLAUDE_CODE_USE_VERTEX=1 \
   -e CLOUD_ML_REGION=us-east5 \
   -e ANTHROPIC_VERTEX_PROJECT_ID=your-gcp-project-id \
@@ -373,8 +375,8 @@ Export your AWS credentials in the host shell and select a region with access to
 
 ```bash
 docker run --rm -i \
-  -v "/absolute/evidence:/evidence:ro" \
-  -v "$HOME/mulder-cases:/home/mulder/.mulder/cases" \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e CLAUDE_CODE_USE_BEDROCK=1 \
   -e AWS_REGION=us-east-1 \
   -e AWS_ACCESS_KEY_ID \
@@ -394,7 +396,9 @@ Use the full Bedrock model or inference profile IDs available in your region. Th
 | `AWS_SECRET_ACCESS_KEY` | AWS secret key |
 | `AWS_SESSION_TOKEN` | Session token for temporary credentials |
 
-If you prefer file-based credentials, mount your whole `~/.aws` directory read-write at `/home/mulder/.aws` by adding `-v "$HOME/.aws:/home/mulder/.aws"` to the Docker options in place of the credential environment flags. This works for both static profiles in `~/.aws/credentials` and `aws login` sessions from AWS CLI 2.36+: the login token cache lives under `~/.aws/login/cache`, so the mount must be writable for the container to refresh it. The same mount serves `bedrock/` models routed through the LiteLLM proxy (see [Using Non-Anthropic Models via LiteLLM](#using-non-anthropic-models-via-litellm)).
+For a static AWS profile, add `-v "$HOME/.aws:/home/mulder/.aws:ro"` in place of the credential environment flags. For an `aws login` session (AWS CLI 2.36+), a compatible SDK needs a read-write mount to refresh tokens in `~/.aws/login/cache`. See the [AWS login credentials provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-login-credentials.html). The same paths apply to `bedrock/` models routed through the LiteLLM proxy.
+
+The full image runs Mulder as UID/GID 1000:1000 and its entrypoint leaves `.aws` permissions alone. The corresponding host identity under Docker's UID/GID mapping needs traversal access to the mounted directories and read access to the profile and credential files. Token refresh also needs write and traversal access to the cache directory and sufficient access to update its files. If your private AWS directory is inaccessible to that identity, use the environment-based launcher above. Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` and include `AWS_SESSION_TOKEN` for temporary credentials.
 
 ### Using Your Own YARA Rules
 
@@ -1228,8 +1232,8 @@ Use the same [volume mounts](#volume-mounts) and [Anthropic setup](#using-an-ant
 
 ```bash
 docker run --rm -i \
-  -v "/absolute/evidence:/evidence:ro" \
-  -v "$HOME/mulder-cases:/home/mulder/.mulder/cases" \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e ANTHROPIC_API_KEY \
   mulder:dev mulder investigate /evidence my-case-id
 ```
