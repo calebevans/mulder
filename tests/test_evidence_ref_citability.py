@@ -103,6 +103,23 @@ def test_a_findings_tool_cannot_be_cited(ctx: MagicMock) -> None:
     assert _submit([str(listing["tool_call_id"])])["status"] == "error"
 
 
+def test_bookkeeping_and_nested_batches_cannot_stand_in_for_negative_searches(
+    ctx: MagicMock,
+) -> None:
+    ctx.audit.log_tool_call("tc_summary", "get_investigation_summary", {}, "hash")
+    ctx.audit.log_tool_call("tc_inner", "run_parallel", {}, "hash", sub_calls=["tc_summary"])
+    ctx.audit.log_tool_call("tc_outer", "run_parallel", {}, "hash", sub_calls=["tc_inner"])
+    ctx.audit.log_tool_call("tc_old_batch", "run_parallel", {}, "hash")
+    ctx.audit.log_tool_call("tc_zero", "search", {"result_count": 0}, "hash")
+    ctx.audit.log_tool_call(
+        "tc_mixed", "run_parallel", {}, "hash", sub_calls=["tc_outer", "tc_zero"]
+    )
+
+    for ref in ("tc_summary", "tc_outer", "tc_old_batch"):
+        assert _submit([ref])["status"] == "error"
+    assert _submit(["tc_zero", "tc_mixed"])["status"] == "accepted"
+
+
 def test_update_applies_the_same_rule(ctx: MagicMock) -> None:
     finding_id = _submit(["tc_aabbccdd"])["finding_id"]
     rejected = _submit(["tc_deadbeef"])

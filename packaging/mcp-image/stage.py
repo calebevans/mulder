@@ -13,6 +13,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 MODULES = [
     "__init__.py",
     "audit.py",
+    "citations.py",
     "collect.py",
     "cut_short.py",
     "db.py",

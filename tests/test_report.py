@@ -289,6 +289,8 @@ class TestRenderAll:
         md_text, html_text, _pdf = renderer.render_all(
             meta, [], summary, audit_path, evidence_integrity=one, generate_pdf=False
         )
+        assert "Audit references identify logged tool calls" in html_text
+        assert "every finding is validated" not in html_text
         for text in (md_text, html_text):
             assert "SHA-256 hashes for 1 file." in " ".join(text.split())
             assert "EWF segment coverage is unknown" in text

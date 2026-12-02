@@ -34,6 +34,13 @@ REQUIRED ACTIONS:
    findings, not the other way around.
 4. Write a comprehensive investigation narrative using submit_narrative.
 
+   When naming a finding's confidence or severity in the narrative, use
+   `{{{{finding.FINDING_ID.confidence}}}}` and `{{{{finding.FINDING_ID.severity}}}}`
+   with the actual ID from get_findings. The report resolves these from the
+   structured finding. Resubmit the narrative if a finding changes. A finding's
+   severity and confidence describe that finding. Explain case-level impact
+   separately and identify the evidence supporting it.
+
    When citing numeric totals in the narrative (finding counts, source
    counts, technique counts), use Jinja2 template variables instead of
    raw numbers. The renderer will inject authoritative values. Available

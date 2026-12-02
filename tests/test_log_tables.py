@@ -19,13 +19,13 @@ from sqlalchemy.exc import OperationalError
 
 from mulder import logtable
 from mulder.audit import AuditLog
+from mulder.citations import uncitable_refs as _uncitable_refs
 from mulder.db import CaseDB
 from mulder.orchestrator import prompts
 from mulder.server import app
 from mulder.server.tool_access import Role, get_tools_for_role
 from mulder.server.tools import cloudlogs, logtables
 from mulder.server.tools.cloudlogs import run_cloud_audit_logs
-from mulder.server.tools.findings import _uncitable_refs
 from mulder.server.tools.logtables import list_log_tables, log_histogram, log_rows, log_top
 
 _TABLE = "weblog.access"

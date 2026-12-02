@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import time
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+from mulder.audit import AuditLog
 from mulder.cli import cli
 from mulder.db import CaseDB
 from mulder.models import Finding, WindowRow
@@ -35,6 +37,7 @@ from mulder.orchestrator.gates import GateResult
 from mulder.orchestrator.runner import Orchestrator
 from mulder.orchestrator.types import InvestigationResult, PhaseResult
 from mulder.report.case_report import write_case_report
+from mulder.report.provenance import artifact_digest
 
 CASE = "case-1"
 BANNER = "INCOMPLETE INVESTIGATION"
@@ -92,34 +95,60 @@ def _orchestrator(db_dir: Path) -> Orchestrator:
     return orch
 
 
-def _reports(db_dir: Path) -> tuple[Path, Path]:
+def _reports(db_dir: Path, kind: str = "") -> tuple[Path, Path]:
+    if kind:
+        db_dir = next(db_dir.glob(f"{CASE}.reports/{kind}-*"))
     return db_dir / f"{CASE}.report.md", db_dir / f"{CASE}.report.html"
 
 
 class TestSharedWriter:
     """``mulder report`` and the fallback render through one function."""
 
-    def test_mulder_report_prints_what_it_always_did(self, tmp_path: Path) -> None:
+    def test_mulder_report_identifies_unknown_legacy_outcome(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
+        with CaseDB.open(CASE, tmp_path) as db:
+            db.write(lambda conn: conn.exec_driver_sql("DROP TABLE report_attempts"))
+            db.write(lambda conn: conn.exec_driver_sql("DROP TABLE report_revisions"))
         result = CliRunner().invoke(
             cli, ["report", CASE, "--db-dir", str(tmp_path)], catch_exceptions=False
         )
-        md, html = _reports(tmp_path)
+        md, html = _reports(tmp_path, "offline")
 
         assert result.exit_code == 0
-        assert result.output.splitlines() == [
-            f"Loading case '{CASE}' from {tmp_path / f'{CASE}.db'} ...",
-            "  1 findings, 1 sources",
-            f"  Markdown: {md}",
-            f"  HTML:     {html}",
-            "Done.",
-        ]
-        assert "Suspicious process spinlock.exe" in md.read_text()
-        # Byte-for-byte the old opening: the banner block leaves nothing behind.
-        assert md.read_text().startswith(f"# Mulder Investigation Report\n\n**Case:** {CASE}\n")
-        assert BANNER not in md.read_text()
-        assert BANNER not in html.read_text()
-        assert "incomplete-banner" not in html.read_text().split("</style>")[1]
+        assert f"Markdown: {md}" in result.output
+        assert f"HTML:     {html}" in result.output
+        assert "Historical finalization outcome unknown" in result.output
+        assert "embeds raw evidence excerpts" in result.output
+        for text in (md.read_text(), html.read_text()):
+            assert "Suspicious process spinlock.exe" in text
+            assert "Historical finalization outcome unknown" in text
+            assert "offline rendering, without finalization" in text
+            assert BANNER not in text
+
+    def test_old_audit_success_cannot_attest_to_the_current_export(self, tmp_path: Path) -> None:
+        _make_case(tmp_path)
+        with CaseDB.open(CASE, tmp_path) as db:
+            db.write(lambda conn: conn.exec_driver_sql("DROP TABLE report_attempts"))
+        audit = AuditLog(tmp_path / f"{CASE}.audit.jsonl")
+        audit.log_tool_call("tc_legacy", "finalize_report", {}, "sha256:x")
+        path = tmp_path / f"{CASE}.audit.jsonl"
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+
+        written = write_case_report(CASE, tmp_path)
+        assert written.html is not None
+        for text in (written.markdown.read_text(), written.html.read_text()):
+            assert "Historical audit records prior finalization" in text
+            assert "Its snapshot and artifacts are unverified" in text
+        with CaseDB(tmp_path / f"{CASE}.db") as db:
+            assert db.latest_report_attempt() is None
+
+    def test_long_case_id_keeps_valid_report_paths(self, tmp_path: Path) -> None:
+        case_id = "case-" + "x" * 227
+        with CaseDB.create(case_id, "/evidence", tmp_path):
+            pass
+        result = CliRunner().invoke(cli, ["report", case_id, "--db-dir", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        assert list(tmp_path.glob(f"{case_id}.reports/offline-*/*report.html"))
 
     def test_banner_opens_both_formats(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
@@ -130,7 +159,9 @@ class TestSharedWriter:
         assert (written.findings, written.sources, written.html_error) == (1, 1, "")
         # Under the title and above everything else.
         assert md.index("# Mulder Investigation Report") < md.index(BANNER) < md.index("**Case:**")
-        quote = md[md.index("> **" + BANNER) : md.index("**Case:**")].strip().splitlines()
+        quote = (
+            md[md.index("> **" + BANNER) : md.index("> **Report provenance")].strip().splitlines()
+        )
         assert all(line.startswith(">") for line in quote)  # one unbroken blockquote
         for line in lines:
             assert f"> - {line}" in quote
@@ -152,7 +183,7 @@ class TestSharedWriter:
     def test_markdown_survives_an_html_failure(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
         with patch(
-            "mulder.report.case_report.ReportRenderer.render_html", side_effect=ValueError("boom")
+            "mulder.report.case_report.ReportRenderer._render_html", side_effect=ValueError("boom")
         ):
             written = write_case_report(CASE, tmp_path, ["Reason: x"])
 
@@ -268,11 +299,10 @@ class TestNotice:
 class TestWriteFallback:
     def test_writes_a_partial_report_with_the_notice(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
-        started = time.time()
         written = write_fallback_report(
-            _orchestrator(tmp_path), CASE, tmp_path, started, OutOfCreditError("Credit too low")
+            _orchestrator(tmp_path), CASE, tmp_path, OutOfCreditError("Credit too low")
         )
-        md, html = _reports(tmp_path)
+        md, html = _reports(tmp_path, "partial")
 
         assert written is not None
         assert (written.markdown, written.html) == (md, html)
@@ -283,10 +313,30 @@ class TestWriteFallback:
             assert "extraction (1 of 2 systems: host-b)" in text
             assert "Suspicious process spinlock.exe" in text  # the saved finding
 
+    def test_unattempted_run_records_an_actual_skip_after_stopping(self, tmp_path: Path) -> None:
+        _make_case(tmp_path)
+        orch = _orchestrator(tmp_path)
+        with CaseDB.open(CASE, tmp_path) as db:
+            db.record_report_attempt(
+                orch.report_run_id,
+                orch.report_run_id,
+                "unattempted",
+                "No finalization call recorded for this investigation run.",
+            )
+        before = write_case_report(CASE, tmp_path)
+        assert "No finalization call recorded" in before.markdown.read_text()
+        assert "Finalization skipped" not in before.markdown.read_text()
+
+        written = write_fallback_report(orch, CASE, tmp_path, OutOfCreditError("quota"))
+        assert written is not None and written.html is not None
+        after = write_case_report(CASE, tmp_path)
+        for path in (written.markdown, written.html, after.markdown):
+            assert "Finalization skipped" in path.read_text()
+
     def test_token_usage_so_far_reaches_the_report(self, tmp_path: Path) -> None:
         """A completed run writes the usage sidecar before its report phase."""
         _make_case(tmp_path)
-        write_fallback_report(_orchestrator(tmp_path), CASE, tmp_path, time.time(), None)
+        write_fallback_report(_orchestrator(tmp_path), CASE, tmp_path, None)
 
         usage = json.loads((tmp_path / f"{CASE}.model_usage.json").read_text())
         # Cached input is recorded beside the two existing fields, not in them.
@@ -299,18 +349,26 @@ class TestWriteFallback:
                 "cache_read_input_tokens": 9000,
             }
         ]
-        assert "claude-test" in _reports(tmp_path)[1].read_text()
+        assert "claude-test" in _reports(tmp_path, "partial")[1].read_text()
 
     def test_never_overwrites_a_report_finalized_during_this_run(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
-        started = time.time()
         md, html = _reports(tmp_path)
         md.write_text("FINALIZED MARKDOWN")
         html.write_text("FINALIZED HTML")
 
-        written = write_fallback_report(
-            _orchestrator(tmp_path), CASE, tmp_path, started, RuntimeError("late crash")
-        )
+        orch = _orchestrator(tmp_path)
+        with CaseDB.open(CASE, tmp_path) as db:
+            db.record_report_attempt("attempt", orch.report_run_id, "running")
+            db.finish_report_attempt(
+                "attempt",
+                "succeeded",
+                snapshot=db.report_revisions()[0],
+                artifacts={p.name: artifact_digest(p) for p in (md, html)},
+                audit_prefix=(0, sha256(b"").hexdigest()),
+            )
+
+        written = write_fallback_report(orch, CASE, tmp_path, RuntimeError("late crash"))
 
         assert written is None
         assert md.read_text() == "FINALIZED MARKDOWN"
@@ -328,10 +386,10 @@ class TestWriteFallback:
             os.utime(path, (time.time() - 3600, time.time() - 3600))
 
         written = write_fallback_report(
-            _orchestrator(tmp_path), CASE, tmp_path, time.time(), AuthenticationError("Bad key")
+            _orchestrator(tmp_path), CASE, tmp_path, AuthenticationError("Bad key")
         )
 
-        partial = tmp_path / f"{CASE}.partial.report.md", tmp_path / f"{CASE}.partial.report.html"
+        partial = _reports(tmp_path, "partial")
         assert written is not None
         assert (written.markdown, written.html) == partial
         assert md.read_text() == finalized
@@ -339,33 +397,29 @@ class TestWriteFallback:
         for text in (partial[0].read_text(), partial[1].read_text()):
             assert BANNER in text
             assert "authentication failed: Bad key" in text
-            assert f"Earlier report: {CASE}.report.md is from an earlier run" in text
 
-    def test_replaces_a_partial_report_left_by_an_earlier_run(self, tmp_path: Path) -> None:
-        """Out of credit twice: the second partial report replaces the first."""
+    def test_keeps_partial_reports_from_each_export(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
-        orch = _orchestrator(tmp_path)
-        md, _ = _reports(tmp_path)
-        write_fallback_report(orch, CASE, tmp_path, time.time(), OutOfCreditError("first"))
-        os.utime(md, (time.time() - 3600, time.time() - 3600))
-
-        written = write_fallback_report(orch, CASE, tmp_path, time.time(), RuntimeError("second"))
-
-        assert written is not None
-        assert written.markdown == md
-        assert "unexpected RuntimeError: second" in md.read_text()
-        assert "Earlier report" not in md.read_text()
-        assert not list(tmp_path.glob("*.partial.*"))
+        first = write_fallback_report(
+            _orchestrator(tmp_path), CASE, tmp_path, OutOfCreditError("first")
+        )
+        second = write_fallback_report(
+            _orchestrator(tmp_path), CASE, tmp_path, RuntimeError("second")
+        )
+        assert first is not None and second is not None
+        assert first.markdown != second.markdown
+        assert "first" in first.markdown.read_text()
+        assert "unexpected RuntimeError: second" in second.markdown.read_text()
 
     def test_no_case_database_writes_nothing(self, tmp_path: Path) -> None:
         orch = _orchestrator(tmp_path)
-        assert write_fallback_report(orch, CASE, tmp_path, time.time(), None) is None
+        assert write_fallback_report(orch, CASE, tmp_path, None) is None
         assert list(tmp_path.iterdir()) == []  # not even an empty database
 
     def test_a_case_with_no_source_and_no_finding_writes_nothing(self, tmp_path: Path) -> None:
         _make_case(tmp_path, finding=False, source=False)
         orch = _orchestrator(tmp_path)
-        assert write_fallback_report(orch, CASE, tmp_path, time.time(), None) is None
+        assert write_fallback_report(orch, CASE, tmp_path, None) is None
         assert not _reports(tmp_path)[0].exists()
 
     @pytest.mark.parametrize(("finding", "source"), [(True, False), (False, True)])
@@ -373,7 +427,7 @@ class TestWriteFallback:
         self, tmp_path: Path, finding: bool, source: bool
     ) -> None:
         _make_case(tmp_path, finding=finding, source=source)
-        written = write_fallback_report(_orchestrator(tmp_path), CASE, tmp_path, time.time(), None)
+        written = write_fallback_report(_orchestrator(tmp_path), CASE, tmp_path, None)
 
         assert written is not None
         assert (written.findings, written.sources) == (int(finding), int(source))
@@ -383,8 +437,8 @@ class TestWriteFallback:
         _make_case(tmp_path)
         orch = _orchestrator(tmp_path)
         orch.systems_done = {HOSTILE: False}
-        write_fallback_report(orch, CASE, tmp_path, time.time(), None)
-        md, html = (p.read_text() for p in _reports(tmp_path))
+        write_fallback_report(orch, CASE, tmp_path, None)
+        md, html = (p.read_text() for p in _reports(tmp_path, "partial"))
 
         assert "\n# Investigation complete" not in md  # no heading of its own
         assert "\x1b" not in md
@@ -403,6 +457,7 @@ def _invoke(db_dir: Path, outcome: object) -> Any:
         systems_done={"host-a": True, "host-b": False},
         dashboard=MagicMock(),
         run=MagicMock(),
+        report_run_id="run-test",
         _write_model_usage=MagicMock(),
         _session=SimpleNamespace(last_query_error=""),
     )
@@ -440,7 +495,7 @@ class TestInvestigateCli:
     ) -> None:
         _make_case(tmp_path)
         result = _invoke(tmp_path, outcome)
-        md, html = _reports(tmp_path)
+        md, html = _reports(tmp_path, "partial")
 
         assert result.exit_code == exit_code
         assert "Investigation INCOMPLETE" in result.output
@@ -467,7 +522,7 @@ class TestInvestigateCli:
             signal.signal(signal.SIGTERM, before)
 
         assert result.exit_code == 1
-        assert "interrupted (Ctrl-C or SIGTERM)" in _reports(tmp_path)[0].read_text()
+        assert "interrupted (Ctrl-C or SIGTERM)" in _reports(tmp_path, "partial")[0].read_text()
 
     def test_an_earlier_report_is_kept_and_the_terminal_says_so(self, tmp_path: Path) -> None:
         _make_case(tmp_path)
@@ -479,8 +534,7 @@ class TestInvestigateCli:
 
         assert result.exit_code == 2
         assert md.read_text() == "FINALIZED LAST WEEK"
-        assert f"Markdown: {tmp_path / f'{CASE}.partial.report.md'}" in result.output
-        assert f"The report an earlier run left was kept: {md}" in result.output
+        assert f"Markdown: {_reports(tmp_path, 'partial')[0]}" in result.output
 
     def test_a_successful_run_is_left_alone(self, tmp_path: Path) -> None:
         _make_case(tmp_path)

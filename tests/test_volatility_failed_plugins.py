@@ -19,12 +19,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from mulder.audit import AuditLog
+from mulder.citations import uncitable_refs as _uncitable_refs
 from mulder.db import CaseDB
 from mulder.extractors.volatility import _plugin_short_name
 from mulder.server import app
 from mulder.server.app import _tool_dispatch_sync
 from mulder.server.tools.extract import volatility  # ensures the tools are registered
-from mulder.server.tools.findings import _uncitable_refs
 
 _VOL = "mulder.server.tools.extract.volatility"
 

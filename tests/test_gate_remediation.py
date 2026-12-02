@@ -109,7 +109,7 @@ async def test_remediation_attempts_count_against_max_retries() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Report phase: the gate keys on the report file, not the tool name (#211)
+# Report phase: propagate the verified finalization outcome through retries
 # ---------------------------------------------------------------------------
 
 READINESS_REFUSED = {
@@ -138,6 +138,7 @@ class _ReportHarness:
         with (
             patch.object(self.orch._session, "execute", side_effect=self.session_execute),
             patch.object(self.orch._server, "get_readiness", return_value=READINESS_REFUSED),
+            patch("mulder.orchestrator.runner.run_report_written", return_value=self.write_report),
         ):
             return await self.orch._run_single_phase(REPORT, prompt_vars={"case_briefing": ""})
 

@@ -20,6 +20,7 @@ import markdown
 from markdown.extensions import Extension
 from markdown.treeprocessors import Treeprocessor
 
+from mulder.citations import historical_citation_note
 from mulder.cut_short import cut_short_label, dropped_count
 from mulder.models import AuditSummary, CaseMetadataRow, Finding, Question, SourceRow
 from mulder.patterns import (
@@ -33,6 +34,8 @@ from mulder.patterns import (
     source_is_cited,
 )
 from mulder.questions import NO_EVIDENCE_TOOLS, backs, no_incident, statuses
+from mulder.report.narrative import narrative_issues, render_finding_status
+from mulder.report.provenance import RAW_HTML_WARNING
 
 logger = logging.getLogger(__name__)
 
@@ -298,7 +301,9 @@ def _parse_audit_log(audit_log_path: Path | str) -> list[dict[str, Any]]:
         if not line:
             continue
         try:
-            entries.append(json.loads(line))
+            entry = json.loads(line)
+            if isinstance(entry, dict):
+                entries.append(entry)
         except json.JSONDecodeError:
             continue
     return entries
@@ -311,8 +316,9 @@ def _build_provenance_chains(
     """For each finding, resolve evidence_refs to their audit log entries."""
     tc_index: dict[str, dict[str, Any]] = {}
     for entry in audit_entries:
-        if entry.get("type") == "tool_call":
-            tc_index[entry["tool_call_id"]] = entry
+        call_id = entry.get("tool_call_id")
+        if entry.get("type") == "tool_call" and isinstance(call_id, str):
+            tc_index[call_id] = entry
 
     chains: list[dict[str, Any]] = []
     for f in findings:
@@ -325,7 +331,9 @@ def _build_provenance_chains(
                         "tool_call_id": ref,
                         "tool_name": entry.get("tool_name", ""),
                         "timestamp": entry.get("timestamp", ""),
-                        "duration_ms": entry.get("duration_ms", 0),
+                        "duration_ms": entry["duration_ms"]
+                        if isinstance(entry.get("duration_ms"), int | float)
+                        else 0,
                         "params": entry.get("params", {}),
                         "output_hash": entry.get("output_hash", ""),
                     }
@@ -1204,6 +1212,8 @@ class ReportRenderer:
         questions: Sequence[Question] | None = None,
         cut_short: Sequence[Mapping[str, str]] = (),
         unanalysed: Mapping[str, int] | None = None,
+        provenance: Sequence[str] = (),
+        narrative_revisions: tuple[int, int | None] | None = None,
     ) -> dict[str, Any]:
         """Assemble template variables from case metadata, findings, audit trail, and sources.
 
@@ -1282,10 +1292,29 @@ class ReportRenderer:
             audit_entries = _parse_audit_log(audit_log_path)
 
         tool_call_entries = [
-            e
+            {
+                **e,
+                "duration_ms": e["duration_ms"]
+                if isinstance(e.get("duration_ms"), int | float)
+                else 0,
+                "timestamp": e["timestamp"] if isinstance(e.get("timestamp"), str) else "",
+            }
             for e in audit_entries
-            if e.get("type") == "tool_call" and e.get("tool_name") != "run_parallel"
+            if e.get("type") == "tool_call"
+            and e.get("tool_name") != "run_parallel"
+            and isinstance(e.get("tool_call_id"), str)
         ]
+
+        citation_entries = {
+            e["tool_call_id"]: e
+            for e in audit_entries
+            if e.get("type") == "tool_call" and isinstance(e.get("tool_call_id"), str)
+        }
+        citation_notes = {
+            ref: note
+            for ref in dict.fromkeys(ref for f in sorted_findings for ref in f.evidence_refs)
+            if (note := historical_citation_note(citation_entries, ref))
+        }
 
         provenance_chains = _build_provenance_chains(sorted_findings, audit_entries)
 
@@ -1411,6 +1440,9 @@ class ReportRenderer:
             "mitre_all_tactics": all_tactics,
             "mitre_tactic_groups": active_tactic_groups,
             "source_windows": source_windows or {},
+            "report_provenance": provenance,
+            "citation_notes": citation_notes,
+            "raw_html_warning": RAW_HTML_WARNING,
             "incomplete": list(incomplete),
             "cut_short": [
                 {"label": cut_short_label(row), "recorded_at": row["recorded_at"]}
@@ -1423,7 +1455,15 @@ class ReportRenderer:
             ),
         }
 
-        rendered_narrative = self._render_narrative_template(case_metadata.narrative or "", ctx)
+        raw_narrative = case_metadata.narrative or ""
+        ctx["narrative_issues"] = (
+            narrative_issues(raw_narrative, sorted_findings, narrative_revisions)
+            if narrative_revisions is not None
+            else []
+        )
+        rendered_narrative = self._render_narrative_template(
+            render_finding_status(raw_narrative, sorted_findings), ctx
+        )
         ctx["narrative"] = rendered_narrative
         ctx["narrative_html"] = _markdown_to_safe_html(rendered_narrative)
 
