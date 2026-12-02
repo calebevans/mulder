@@ -59,7 +59,12 @@ def _reports(db_dir: Path) -> list[str]:
         cli, ["report", CASE, "--db-dir", str(db_dir)], catch_exceptions=False
     )
     assert result.exit_code == 0, result.output
-    return [(db_dir / f"{CASE}.report.{ext}").read_text() for ext in ("md", "html")]
+    paths = {}
+    for line in result.output.splitlines():
+        if line.strip().startswith(("Markdown:", "HTML:")):
+            label, path = line.split(":", 1)
+            paths[label.strip()] = Path(path.strip())
+    return [paths[label].read_text() for label in ("Markdown", "HTML")]
 
 
 def _recorded(db_dir: Path) -> dict[str, object]:
