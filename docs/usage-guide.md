@@ -448,11 +448,11 @@ Each phase passes through a quality gate before proceeding. The investigation ru
 
 **Out of credit.** If the provider reports that the account has no credit left or has reached a hard spending limit (for example Anthropic's "credit balance is too low", OpenAI's `insufficient_quota`, HTTP 402, or a LiteLLM budget), the investigation stops at once. No further phases, retries or continuations are started, because each would fail the same way. Ordinary rate limiting (requests or tokens per minute, HTTP 429 "too many requests") is not treated this way and is handled as before.
 
-**Partial report.** When a run ends without a finalized report and the case database already holds at least one indexed source or finding, Mulder renders `{case_id}.report.md` and `{case_id}.report.html` from the database, the way `mulder report` does, and prints where they are. Both open with an **INCOMPLETE INVESTIGATION** banner naming the phase the run stopped in, the reason, and the phases and systems that were not completed (the first ten unfinished systems by name, the rest as a count). When a gate failed and the last session ended on a provider error, such as an ordinary HTTP 429, the reason quotes that error too.
+**Partial report.** When a run ends without a finalized report and the case database already holds at least one indexed source or finding, Mulder renders Markdown and HTML from the database in a separate `{case_id}.reports/partial-<export-id>/` directory and prints where they are. Both open with an **INCOMPLETE INVESTIGATION** banner naming the phase the run stopped in, the reason, and the phases and systems that were not completed (the first ten unfinished systems by name, the rest as a count). When a gate failed and the last session ended on a provider error, such as an ordinary HTTP 429, the reason quotes that error too.
 
 Read a partial report for what it is. Its findings were saved before the run stopped and it has not passed the finalize gates. Evidence the run never reached was not examined, so a finding that is absent is not a clean result.
 
-A partial report never replaces a finished one. A report that was finalized during the same run is left alone and no partial report is written. A report left by an earlier run of the same case is kept as well: the partial report is then written beside it as `{case_id}.partial.report.md` and `{case_id}.partial.report.html`, and its banner says so. Only an earlier partial report is replaced.
+Each export uses a separate directory. When the current run has a recorded successful finalization for the current revision and the saved files still match, Mulder keeps that export and skips the fallback. Earlier exports remain available in their original locations.
 
 The case database and audit log are kept either way.
 
@@ -1173,10 +1173,26 @@ After an investigation completes, all artifacts are written to the cases directo
 
 ### Reports
 
+Each offline export goes into a new `{case_id}.reports/offline-<export-id>/`
+directory. Successful finalizations are saved separately under
+`{case_id}.reports/finalized-<attempt-id>/`. The CLI and report show whether
+finalization was refused, skipped, failed, interrupted, or succeeded for the
+current revision. A prior success becomes stale after saved case inputs
+change. Legacy cases may have an unknown outcome or an audit record of a
+prior success whose snapshot and files cannot be verified.
+Before treating a shared file as finalized, verify its attempt and file
+digest against the originating case database. If a newer export is damaged,
+Mulder can still verify an earlier intact export of the same revision.
+
 | File | Description |
 |------|-------------|
 | `{case_id}.report.md` | Markdown report for plain-text review |
-| `{case_id}.report.html` | Self-contained HTML report with dark/light theme and sidebar navigation |
+| `{case_id}.report.html` | Self-contained HTML report with sidebar navigation and embedded raw evidence excerpts |
+
+**Handle the HTML as evidence.** The file embeds raw excerpts for the evidence
+browser, which may include email addresses, file paths, and search history.
+Readers can extract those excerpts from the file itself. Review the export
+before sharing and use controlled distribution when needed.
 
 All report formats include an executive summary, severity overview, evidence integrity hashes, attack timeline, detailed findings with MITRE ATT&CK mappings, IOC tables, audit metrics, and a sources appendix.
 

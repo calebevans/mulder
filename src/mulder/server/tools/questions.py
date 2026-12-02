@@ -12,10 +12,10 @@ from __future__ import annotations
 from typing import Literal, cast
 
 from mulder.audit import AuditLog
+from mulder.citations import is_citable, uncitable_refs
 from mulder.questions import (
     MAX_REASON_CHARS,
     NEGATIVE_PREFIX,
-    NO_EVIDENCE_TOOLS,
     backs,
     clean,
     open_questions,
@@ -23,7 +23,6 @@ from mulder.questions import (
 from mulder.server.app import get_cfg, get_ctx, mcp
 from mulder.server.helpers import audited_tool
 from mulder.server.tool_access import ANALYSTS, Role, tool_access
-from mulder.server.tools.findings import _is_citable, _uncitable_refs
 
 _Resolution = Literal["answered", "ruled_out", "undetermined"]
 _RESOLUTIONS = ("answered", "ruled_out", "undetermined")
@@ -137,15 +136,13 @@ def resolve_question(
                 why = "no such finding"
             elif not backs(resolution, finding):
                 why = "not that kind of finding"
-            elif uncitable := _uncitable_refs(audit, finding.evidence_refs):
+            elif uncitable := uncitable_refs(
+                audit, finding.evidence_refs, allow_legacy_context=True
+            ):
                 shown = [ref[:_MAX_ID_CHARS] for ref in uncitable[:_MAX_IDS_SHOWN]]
                 why = f"cites {shown}, not successful calls to an evidence tool"
-            # A finding may cite any successful call, bookkeeping included.
-            # Resting a question on it takes more: something has to have
-            # looked.
-            elif not any(
-                _is_citable(audit, ref, refused=NO_EVIDENCE_TOOLS) for ref in finding.evidence_refs
-            ):
+            # Historical findings can contain context calls alongside evidence.
+            elif not any(is_citable(audit, ref) for ref in finding.evidence_refs):
                 why = "cites no call that extracted, searched or read evidence"
             else:
                 backing.append(fid)

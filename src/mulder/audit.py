@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -42,7 +43,7 @@ class AuditLog:
     ``submit_finding`` and provenance chain resolution.
     """
 
-    def __init__(self, log_path: Path) -> None:
+    def __init__(self, log_path: Path, *, capture_snapshot: bool = False) -> None:
         """Open or create an audit log at ``log_path`` and load existing entries."""
         self._log_path = Path(log_path)
         self._lock = threading.Lock()
@@ -57,25 +58,38 @@ class AuditLog:
         self._estimated_input_tokens: int = 0
         self._estimated_output_tokens: int = 0
         self._timestamps: list[str] = []
-        self._load_existing()
+        self.snapshot_entries: list[dict[str, object]] = []
+        self.snapshot_size = 0
+        self.snapshot_digest = hashlib.sha256(b"").hexdigest()
+        self._load_existing(capture_snapshot)
 
-    def _load_existing(self) -> None:
-        """Populate in-memory indexes from an existing JSONL file."""
-        if not self._log_path.exists():
+    def _load_existing(self, capture_snapshot: bool) -> None:
+        """Populate indexes and optionally capture the consumed audit prefix."""
+        try:
+            stream = self._log_path.open("rb")
+        except FileNotFoundError:
             return
         parse_errors = 0
-        with open(self._log_path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
+        digest = hashlib.sha256()
+        with stream as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                entry = None
                 try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
+                    if line:
+                        entry = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     parse_errors += 1
-                    continue
+                    if capture_snapshot and not raw_line.endswith(b"\n"):
+                        break  # Incomplete append at the end of the snapshot.
+                if capture_snapshot:
+                    digest.update(raw_line)
+                    self.snapshot_size += len(raw_line)
                 if isinstance(entry, dict):
                     self._index_entry(cast(dict[str, object], entry))
+                    if capture_snapshot:
+                        self.snapshot_entries.append(entry)
+        self.snapshot_digest = digest.hexdigest()
         if parse_errors > 0:
             logger.warning(
                 "Audit log %s: %d lines failed to parse (possible corruption)",

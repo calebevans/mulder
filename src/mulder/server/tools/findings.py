@@ -14,21 +14,30 @@ citation coverage before allowing report generation.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shutil
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
 
 from mulder.audit import AuditLog
+from mulder.citations import is_citable, uncitable_refs
 from mulder.models import AuditSummary, CaseMetadataRow, Finding, Question, SourceRow
 from mulder.patterns import SEVERITY_ORDER, is_evidence_source, source_is_cited
 from mulder.questions import MIN_NON_NEGATIVE_FINDINGS, open_questions, resolved_path
-from mulder.report.renderer import ReportRenderer
+from mulder.report.case_report import render_case_report
+from mulder.report.narrative import narrative_issues
+from mulder.report.provenance import (
+    RAW_HTML_WARNING,
+    RUN_ID_ENV,
+    artifact_digest,
+    audit_prefix_matches,
+)
 from mulder.server.app import get_ctx, get_job_store, mcp
 from mulder.server.helpers import error_response, hash_output, make_tool_call_id
 from mulder.server.tool_access import ANALYSTS, Role, tool_access
@@ -45,23 +54,6 @@ _MIN_NON_NEGATIVE_FINDINGS = MIN_NON_NEGATIVE_FINDINGS
 # extraction (hundreds of feature files) is not penalised (issue #221).
 _CITATION_ADVISORY_PCT = 25.0
 _MIN_CITED_SOURCES = 3
-
-# This module's own tools, and resolve_question, which closes a question on a
-# finding: their output is the investigation's bookkeeping, not evidence, and
-# citing one (even a rejected submission) would let a finding vouch for itself.
-_FINDING_TOOLS = frozenset(
-    {
-        "submit_finding",
-        "update_finding",
-        "delete_finding",
-        "get_findings",
-        "submit_narrative",
-        "finalize_report",
-        "deduplicate_findings",
-        "resolve_question",
-    }
-)
-
 
 # Findings the timestamp_coverage gate leaves alone: negative findings and
 # state-not-event severities. Keep in step with _evaluate_finalize_gates.
@@ -103,6 +95,7 @@ def _evaluate_finalize_gates(
     sources: list[SourceRow],
     audit_summary: AuditSummary,
     questions: Sequence[Question] = (),
+    narrative_revisions: tuple[int, int | None] | None = None,
 ) -> list[dict[str, object]]:
     """Evaluate all finalize_report hard gates and return per-gate results.
 
@@ -174,7 +167,13 @@ def _evaluate_finalize_gates(
     # Gate 3: Narrative submitted
     passed = bool(case_metadata.narrative and case_metadata.narrative.strip())
     if passed:
-        detail = "Narrative is present"
+        issues = (
+            narrative_issues(case_metadata.narrative or "", findings, narrative_revisions)
+            if narrative_revisions is not None
+            else []
+        )
+        passed = not issues
+        detail = " ".join(issues) if issues else "Narrative is present"
     else:
         detail = (
             "No narrative submitted. Call submit_narrative with a complete "
@@ -251,45 +250,6 @@ def _evaluate_finalize_gates(
     return gates
 
 
-def _is_citable(
-    audit: AuditLog,
-    ref: str,
-    seen: frozenset[str] = frozenset(),
-    refused: frozenset[str] = _FINDING_TOOLS,
-) -> bool:
-    """True if *ref* is a logged, successful call to an evidence tool.
-
-    An aggregate entry (one that lists ``sub_calls``, such as a ``run_parallel``
-    batch) is citable only through its children: at least one of them must be
-    citable in turn, so an empty batch, a batch of failed calls or a batch that
-    only wrapped a findings tool cannot launder them into evidence.
-
-    ``refused`` names the tools whose calls do not count. ``resolve_question``
-    passes a wider set than a finding is held to.
-    """
-    entry = audit.get_tool_call(ref)
-    if (
-        entry is None
-        or ref in seen
-        or entry.get("status") == "error"
-        or entry.get("tool_name") in refused
-    ):
-        return False
-    sub_calls = entry.get("sub_calls")
-    if sub_calls is None:
-        return True
-    children = sub_calls if isinstance(sub_calls, list) else []
-    return any(
-        isinstance(child, str) and _is_citable(audit, child, seen | {ref}, refused)
-        for child in children
-    )
-
-
-def _uncitable_refs(audit: AuditLog, evidence_refs: list[str]) -> list[str]:
-    """Refs that are not a logged, successful call to an evidence tool."""
-    return [ref for ref in evidence_refs if not _is_citable(audit, ref)]
-
-
 def _sanitize_event_time(ts: str | None) -> tuple[str | None, str | None]:
     """Validate an event timestamp and nullify day-precision placeholders.
 
@@ -356,11 +316,11 @@ def submit_finding(
     tc_id = make_tool_call_id()
     t0 = time.monotonic()
 
-    invalid_refs = _uncitable_refs(ctx.audit, evidence_refs)
+    invalid_refs = uncitable_refs(ctx.audit, evidence_refs)
     if invalid_refs:
-        recent_ids = sorted(
-            ref for ref in ctx.audit.tool_call_ids if not _uncitable_refs(ctx.audit, [ref])
-        )[-10:]
+        recent_ids = sorted(ref for ref in ctx.audit.tool_call_ids if is_citable(ctx.audit, ref))[
+            -10:
+        ]
         resp = error_response(
             tc_id,
             "submit_finding",
@@ -510,10 +470,10 @@ def update_finding(
     if evidence_refs == []:
         evidence_refs = None  # a finding must keep >=1 ref; treat [] as "unchanged" (#239)
     if evidence_refs is not None:
-        invalid_refs = _uncitable_refs(ctx.audit, evidence_refs)
+        invalid_refs = uncitable_refs(ctx.audit, evidence_refs)
         if invalid_refs:
             recent_ids = sorted(
-                ref for ref in ctx.audit.tool_call_ids if not _uncitable_refs(ctx.audit, [ref])
+                ref for ref in ctx.audit.tool_call_ids if is_citable(ctx.audit, ref)
             )[-10:]
             resp = error_response(
                 tc_id,
@@ -655,12 +615,19 @@ def submit_narrative(narrative: str) -> dict[str, object]:
     t0 = time.monotonic()
 
     ctx.db.set_narrative(narrative)
+    _, findings_revision, narrative_revision = ctx.db.report_revisions()
+    issues = narrative_issues(
+        narrative, ctx.db.get_findings(), (findings_revision, narrative_revision)
+    )
 
     result: dict[str, object] = {
         "tool_call_id": tc_id,
         "status": "accepted",
         "length": len(narrative),
     }
+
+    if issues:
+        result["warnings"] = issues
 
     elapsed = (time.monotonic() - t0) * 1000
     ctx.audit.log_tool_call(
@@ -745,149 +712,132 @@ def finalize_report() -> dict[str, object]:
     tc_id = make_tool_call_id()
     t0 = time.monotonic()
 
+    attempt_id = uuid4().hex
+    db = ctx.db
+    run_id = os.environ.get(RUN_ID_ENV, "")
+    db.record_report_attempt(attempt_id, run_id, "running")
+
+    def refuse(message: str) -> dict[str, object]:
+        db.finish_report_attempt(attempt_id, "refused", message)
+        return {"tool_call_id": tc_id, "status": "blocked", "error_message": message}
+
+    report_dir = db.db_path.parent
     try:
-        store = get_job_store()
-        for batch_id in store.batch_ids():
-            status = store.get_batch_status(batch_id)
-            if status and not status.get("all_done", False):
-                running = status.get("running", 0)
-                pending = status.get("pending", 0)
-                return {
-                    "tool_call_id": tc_id,
-                    "status": "blocked",
-                    "error_message": (
+        try:
+            store = get_job_store()
+        except RuntimeError:
+            store = None
+        if store is not None:
+            for batch_id in store.batch_ids():
+                status = store.get_batch_status(batch_id)
+                if status and not status.get("all_done", False):
+                    running = status.get("running", 0)
+                    pending = status.get("pending", 0)
+                    return refuse(
                         f"Cannot finalize: batch {batch_id} still has "
                         f"{running} running and {pending} pending jobs. "
                         f"Call check_extraction_status('{batch_id}') and "
                         f"get_completed_results('{batch_id}') first."
-                    ),
-                }
-    except RuntimeError:
-        pass
+                    )
 
-    findings = ctx.db.get_findings()
-    case_metadata = ctx.db.get_case_metadata()
-    audit_summary = ctx.audit.summary()
-    sources_list = ctx.db.get_sources()
-    questions = ctx.db.get_questions()
+        revisions = db.report_revisions()
+        snapshot, findings_revision, narrative_revision = revisions
+        findings = db.get_findings()
+        case_metadata = db.get_case_metadata()
+        sources = db.get_sources()
+        questions = db.get_questions()
+        audit_path = db.db_path.with_suffix(".audit.jsonl")
+        audit = AuditLog(audit_path, capture_snapshot=True)
+        gates = _evaluate_finalize_gates(
+            findings,
+            case_metadata,
+            sources,
+            audit.summary(),
+            questions,
+            (findings_revision, narrative_revision),
+        )
+        for gate in gates:
+            if not gate["passed"]:
+                return refuse(f"Gate '{gate['name']}' failed: {gate['detail']}")
 
-    gate_results = _evaluate_finalize_gates(
-        findings, case_metadata, sources_list, audit_summary, questions
-    )
-    for gate in gate_results:
-        if not gate["passed"]:
-            return {
-                "tool_call_id": tc_id,
-                "status": "blocked",
-                "error_message": f"Gate '{gate['name']}' failed: {gate['detail']}",
+        written = render_case_report(
+            db,
+            case_metadata,
+            findings,
+            sources,
+            questions,
+            audit,
+            revisions,
+            [
+                f"Finalization attempt {attempt_id}. Readiness gates passed for case "
+                f"revision {snapshot}. Verify the successful attempt record and file digest "
+                "in the case database before treating this file as finalized."
+            ],
+            kind="finalized",
+            export_id=attempt_id,
+        )
+        try:
+            paths = [written.markdown]
+            if written.html is not None:
+                paths.append(written.html)
+            artifacts = {
+                str(path.relative_to(report_dir)): artifact_digest(path) for path in paths
             }
-
-    evidence_integrity = ctx.db.get_evidence_registry()
-    cut_short = ctx.db.get_cut_short()
-    unanalysed = ctx.db.get_unanalysed()
-
-    db_path = Path(ctx.db.db_path)
-    report_dir = db_path.parent
-    report_path = report_dir / f"{case_metadata.case_id}.report.md"
-    audit_log_path = report_dir / f"{case_metadata.case_id}.audit.jsonl"
-
-    renderer = ReportRenderer()
-
-    _MAX_WINDOWS_PER_SOURCE = 50
-    source_names = [s.source_name for s in sources_list]
-    bulk_windows = ctx.db.get_capped_windows_by_sources(source_names, _MAX_WINDOWS_PER_SOURCE)
-    source_windows: dict[str, list[dict[str, object]]] = {}
-    for sname, (windows, total) in bulk_windows.items():
-        source_windows[sname] = [
-            {
-                "line_start": w.line_start,
-                "line_end": w.line_end,
-                "event_time": w.event_time,
-                "raw_text": w.raw_text,
-                "total": total,
-                "truncated": total > _MAX_WINDOWS_PER_SOURCE,
-            }
-            for w in windows
-        ]
-
-    enrichment_rows = ctx.db.get_windows_by_source("enrichment.iocs")
-    enrichment_windows: list[dict[str, Any]] = [{"raw_text": w.raw_text} for w in enrichment_rows]
-
-    html_path: Path | None = report_dir / f"{case_metadata.case_id}.report.html"
-    try:
-        report_text, html_text, _ = renderer.render_all(
-            case_metadata=case_metadata,
-            findings=findings,
-            audit_summary=audit_summary,
-            audit_log_path=audit_log_path,
-            sources_list=sources_list,
-            evidence_integrity=evidence_integrity,
-            source_windows=source_windows,
-            generate_pdf=False,
-            enrichment_windows=enrichment_windows,
-            questions=questions,
-            cut_short=cut_short,
-            unanalysed=unanalysed,
-        )
-    except Exception as exc:
-        logger.warning(
-            "HTML report generation failed, falling back to markdown only", exc_info=True
-        )
-        report_text = renderer.render(
-            case_metadata=case_metadata,
-            findings=findings,
-            audit_summary=audit_summary,
-            audit_log_path=audit_log_path,
-            sources_list=sources_list,
-            evidence_integrity=evidence_integrity,
-            enrichment_windows=enrichment_windows,
-            questions=questions,
-            cut_short=cut_short,
-            unanalysed=unanalysed,
-        )
-        html_text = ""
-        html_warning: str | None = f"HTML report generation failed: {exc}"
-        html_path = None
-    else:
-        html_warning = None
-
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(report_text, encoding="utf-8")
-    if html_path is not None and html_text:
-        html_path.write_text(html_text, encoding="utf-8")
+            audit_prefix = (audit.snapshot_size, audit.snapshot_digest)
+            if not audit_prefix_matches(audit_path, *audit_prefix):
+                raise RuntimeError("Audit changed during report generation. Retry finalization.")
+            db.finish_report_attempt(
+                attempt_id, "succeeded", written.html_error, snapshot, artifacts, audit_prefix
+            )
+        except BaseException:
+            shutil.rmtree(written.markdown.parent, ignore_errors=True)
+            raise
+    except BaseException as exc:
+        db.finish_report_attempt(attempt_id, "failed", str(exc) or type(exc).__name__)
+        if not isinstance(exc, Exception):
+            raise
+        logger.warning("Report finalization failed", exc_info=True)
+        return {"tool_call_id": tc_id, "status": "error", "error_message": str(exc)}
 
     log_src = report_dir / "mulder.log"
     log_dest = report_dir / f"{case_metadata.case_id}.mulder.log"
     if log_src.exists() and log_src != log_dest:
         try:
-            import shutil
-
-            shutil.copy2(str(log_src), str(log_dest))
+            shutil.copy2(log_src, log_dest)
         except OSError as exc:
-            logger.debug("Failed to copy audit log: %s", exc)
+            logger.debug("Failed to copy investigation log: %s", exc)
 
     result: dict[str, object] = {
         "tool_call_id": tc_id,
-        "report_path": str(report_path),
-        "html_report_path": str(html_path) if html_path else None,
+        "status": "success",
+        "finalization_attempt": attempt_id,
+        "report_path": str(written.markdown),
+        "html_report_path": str(written.html) if written.html else None,
         "log_path": str(log_dest) if log_dest.exists() else str(log_src),
         "finding_count": len(findings),
         "confirmed_count": sum(1 for f in findings if f.confidence == "confirmed"),
         "inference_count": sum(1 for f in findings if f.confidence == "inference"),
     }
-    if html_warning:
-        result["html_warning"] = html_warning
-    if invalid := ctx.db.get_invalid_findings():
+    if written.html:
+        result["html_disclosure"] = RAW_HTML_WARNING
+        logger.warning("%s", RAW_HTML_WARNING)
+    elif written.html_error:
+        result["html_warning"] = f"HTML report generation failed: {written.html_error}"
+    if invalid := db.get_invalid_findings():
         result["invalid_findings"] = invalid
 
     elapsed = (time.monotonic() - t0) * 1000
-    ctx.audit.log_tool_call(
-        tool_call_id=tc_id,
-        tool_name="finalize_report",
-        params={},
-        output_hash=hash_output(result),
-        duration_ms=elapsed,
-    )
+    try:
+        ctx.audit.log_tool_call(
+            tool_call_id=tc_id,
+            tool_name="finalize_report",
+            params={"attempt_id": attempt_id, "case_revision": snapshot},
+            output_hash=hash_output(result),
+            duration_ms=elapsed,
+        )
+    except OSError:
+        logger.warning("Finalization completed, but the audit append failed", exc_info=True)
+        result["audit_warning"] = "The case DB records finalization. The audit append failed."
     return result
 
 

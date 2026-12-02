@@ -176,7 +176,8 @@ async def test_session_with_case_id_preloads_case_in_mcp_server(tmp_path: Path) 
     assert servers["mulder"]["command"] == "mulder"
     assert servers["mulder"]["args"] == ["serve", "--case-id", "CASE-230"]
     assert servers["mulder"]["env"] == {
-        "MULDER_ALLOWED_TOOLS": ",".join(CATALOG.single_allowed_tools)
+        "MULDER_ALLOWED_TOOLS": ",".join(CATALOG.single_allowed_tools),
+        "MULDER_REPORT_RUN_ID": orch.report_run_id,
     }
     assert servers["other"] == {"command": "other-server"}
     assert options.strict_mcp_config is True

@@ -21,7 +21,6 @@ from mulder.orchestrator.errors import (
     ModelNotAvailableError,
     OutOfCreditError,
 )
-from mulder.orchestrator.gates import report_written
 from mulder.orchestrator.phases import (
     ALTERNATIVE_NARRATIVE,
     CATALOG,
@@ -30,6 +29,7 @@ from mulder.orchestrator.phases import (
     REPORT,
 )
 from mulder.report.case_report import WrittenReport, write_case_report
+from mulder.report.provenance import run_report_written
 
 if TYPE_CHECKING:
     from mulder.orchestrator.runner import Orchestrator
@@ -39,10 +39,6 @@ logger = logging.getLogger(__name__)
 _PHASE_ORDER: tuple[str, ...] = tuple(
     phase.name for phase in (CATALOG, EXTRACTION, CROSS_SYSTEM, ALTERNATIVE_NARRATIVE, REPORT)
 )
-
-#: How a partial report's Markdown opens (``report/templates/report.md.j2``).
-#: A finalized report has its ``**Case:**`` line there instead.
-_PARTIAL_HEAD = "# Mulder Investigation Report\n\n> **INCOMPLETE INVESTIGATION"
 
 #: Unfinished systems the banner names; the rest are counted.
 _MAX_SYSTEMS = 10
@@ -64,16 +60,6 @@ def _one_line(text: str, limit: int = 300) -> str:
     """
     flat = " ".join("".join(c if c.isprintable() else " " for c in text).split())
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
-
-
-def _is_partial(report: Path) -> bool:
-    """Return True when *report* is a partial report an earlier run left.
-
-    The banner sits at a fixed place above all case content, so nothing a
-    finding or source says can make a finalized report look partial.
-    """
-    with report.open(encoding="utf-8", errors="replace") as handle:
-        return handle.read(len(_PARTIAL_HEAD)) == _PARTIAL_HEAD
 
 
 def not_completed(orchestrator: Orchestrator) -> list[str]:
@@ -159,51 +145,28 @@ def write_fallback_report(
     orchestrator: Orchestrator,
     case_id: str,
     db_dir: Path,
-    started_at: float,
     error: BaseException | None,
 ) -> WrittenReport | None:
-    """Render a partial report unless this run already finalized one.
-
-    Args:
-        orchestrator: The orchestrator whose run just ended.
-        case_id: Case identifier.
-        db_dir: Directory holding the case database.
-        started_at: ``time.time()`` taken before the run started.
-        error: What ended the run, or None for a gate failure.
-
-    Returns:
-        What was written, or None when nothing was: the report was finalized
-        during this run (it is never overwritten), there is no case
-        database, or it holds no source and no finding yet. When an earlier
-        run left a report that is not itself a partial one, that report is
-        kept and this one is written as ``<case_id>.partial.report.*``.
-    """
-    report = db_dir / f"{case_id}.report.md"
-    if report_written(report, started_at):
+    """Leave a separate partial export when the run cannot deliver a final report."""
+    run_id = orchestrator.report_run_id
+    if run_report_written(case_id, db_dir, run_id):
         return None
-    db_path = db_dir / f"{case_id}.db"
-    if not db_path.is_file():
-        logger.info("No partial report: no case database at %s", db_path)
+    if not (db_dir / f"{case_id}.db").is_file():
+        logger.info("No partial report: no case database for %s", case_id)
         return None
-    with CaseDB(db_path) as case_db:
+
+    notice = incomplete_notice(orchestrator, error)
+    with CaseDB.open(case_id, db_dir) as case_db:
+        attempt = case_db.latest_report_attempt(run_id)
+        if attempt is None:
+            case_db.record_report_attempt(run_id, run_id, "skipped", notice[1])
+        elif attempt["attempt_id"] == run_id:
+            case_db.finish_report_attempt(run_id, "skipped", notice[1])
         if not case_db.get_source_count() and not case_db.get_findings():
             logger.info("No partial report: the case has no sources or findings yet")
             return None
 
-    # The report's token table reads this sidecar, which a completed run
-    # writes just before its report phase.
     orchestrator._write_model_usage()
-    notice = incomplete_notice(orchestrator, error)
-    stem = case_id
-    if report.is_file() and not _is_partial(report):
-        # An earlier run's report: that run's deliverable, which cannot be
-        # rendered again from here (``finalize_report`` adds IOC enrichment)
-        # and for which this run's banner would be false. Write beside it.
-        stem = f"{case_id}.partial"
-        notice.append(
-            f"Earlier report: {_one_line(report.name)} is from an earlier run of this case "
-            "and was kept unchanged"
-        )
-    written = write_case_report(case_id, db_dir, notice, stem)
+    written = write_case_report(case_id, db_dir, notice, run_id=run_id)
     logger.warning("Investigation incomplete; partial report written to %s", written.markdown)
     return written

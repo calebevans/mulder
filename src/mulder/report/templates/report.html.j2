@@ -352,9 +352,6 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
 .finding-desc pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; font-family: var(--mono); font-size: 0.78rem; line-height: 1.5; margin: 0.6rem 0; }
 .finding-desc code { font-family: var(--mono); font-size: 0.82em; background: var(--surface3); padding: 0.15em 0.35em; border-radius: 4px; }
 .finding-desc ul, .finding-desc ol { margin: 0.3rem 0 0.6rem 1.5rem; }
-.evidence-strength { display: flex; align-items: center; gap: 0.5rem; padding: 0 1.25rem 0.75rem; font-size: 0.72rem; color: var(--text-dim); }
-.evidence-strength-bar { flex: 1; max-width: 120px; height: 4px; background: var(--surface2); border-radius: 2px; overflow: hidden; }
-.evidence-strength-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); border-radius: 2px; transition: width 0.6s ease; }
 .finding-related { padding: 0 1.25rem 0.75rem; display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .finding-related-link { font-size: 0.7rem; color: var(--accent); cursor: pointer; background: var(--accent-dim); padding: 0.2em 0.5em; border-radius: 4px; text-decoration: none; transition: background 0.15s; }
 .finding-related-link:hover { background: var(--accent-glow); }
@@ -583,9 +580,9 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       <span class="nav-icon">&#9876;</span> ATT&amp;CK
       <span class="nav-badge">{{ mitre_techniques | length }}</span>
     </a>{% endif %}
-    {% if evidence_integrity %}<a class="nav-item" onclick="navigate('integrity')" data-page="integrity">
+    <a class="nav-item" onclick="navigate('integrity')" data-page="integrity">
       <span class="nav-icon">&#9745;</span> Hashes
-    </a>{% endif %}
+    </a>
     <div class="nav-section-label">Evidence</div>
     <a class="nav-item" onclick="navigate('evidence')" data-page="evidence">
       <span class="nav-icon">&#128269;</span> Evidence Browser
@@ -615,15 +612,23 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
 {%- if incomplete %}
 <div class="incomplete-banner" role="alert">
   <strong>INCOMPLETE INVESTIGATION: THIS IS A PARTIAL REPORT.</strong>
-  <code>mulder investigate</code> ended without finalizing a report, so this one was rendered from the case database as it stood.
+  This run did not leave a verified final report for this case revision. This export shows the saved case database.
   <ul>
     {%- for line in incomplete %}
     <li>{{ line }}</li>
     {%- endfor %}
   </ul>
-  The findings below were saved before the run stopped. This report has not passed the finalize gates (minimum findings, timestamp coverage, coverage audits, submitted narrative), and the phases listed as not completed did not review these findings. Evidence the run did not reach was not examined: a finding that is absent here is not a clean result.
+  This partial export has not passed the finalize gates. Review the unfinished phases and systems before relying on its conclusions. Where evidence was not examined, an absent finding is not a clean result.
 </div>
 {%- endif %}
+
+{% if report_provenance %}
+<div class="incomplete-banner">
+  <strong>Report provenance</strong>
+  <ul>{% for line in report_provenance %}<li>{{ line }}</li>{% endfor %}</ul>
+  <p>{{ raw_html_warning }}</p>
+</div>
+{% endif %}
 
 <!-- ==================== DASHBOARD ==================== -->
 <div class="page active" id="page-dashboard">
@@ -700,9 +705,12 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
   <div class="card mb-1 mt-2">
     <div class="card-header">&#9745; Forensic Soundness and Evidence Integrity</div>
     <div class="card-body" style="font-size:0.88rem;line-height:1.7;color:var(--text-muted);">
-      Analysis was executed via a read-only Model Context Protocol (MCP) server mapped to the SANS SIFT toolchain. The MCP architecture enforces structural evidence protection: original evidence files were mounted as read-only volumes, all tool interactions are typed functions (no shell access), and every finding is validated against the append-only audit log before acceptance.
-      {% if evidence_integrity %}SHA-256 hashes were computed at ingestion for {{ evidence_integrity | length }} original evidence file{{ '' if evidence_integrity | length == 1 else 's' }} and recorded in the case database.{% endif %}
-      {{ total_tool_calls }} tool calls executed across {{ sources | length }} indexed sources with full provenance tracking.
+      Findings are saved case records. Audit references identify logged tool calls
+      and can help a reviewer trace evidence. Reference checks do not establish
+      that the calls substantiate a claim.
+      {% if evidence_integrity %}The case database contains SHA-256 hashes for {{ evidence_integrity | length }} file{{ '' if evidence_integrity | length == 1 else 's' }}.{% endif %}
+      Tool calls recorded in the available JSONL audit log: {{ total_tool_calls }}.
+      Indexed sources: {{ sources_list | length }}.
     </div>
   </div>
 
@@ -777,25 +785,43 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
 </div>
 
 <!-- ==================== EVIDENCE HASHES ==================== -->
-{% if evidence_integrity %}
 <div class="page" id="page-integrity">
   <div class="page-header">
     <h2>Evidence Hashes</h2>
-    <div class="subtitle">SHA-256 hashes recorded at ingestion &mdash; verify with <code>sha256sum &lt;file&gt;</code></div>
+    <div class="subtitle">Compare individual SHA-256 digests with <code>sha256sum &lt;file&gt;</code>.</div>
   </div>
   <div class="card" style="margin-bottom:1.5rem;">
-    <div style="display:flex;align-items:center;gap:1rem;padding:1rem 1.25rem;">
-      <span class="badge" style="background:var(--info-dim);color:var(--info);font-size:0.85rem;padding:0.4rem 0.8rem;">{{ evidence_integrity | length }} FILES</span>
-      <span style="color:var(--text-muted)">Hashes computed during evidence ingestion. Compare against your local copies to confirm integrity.</span>
+    <div class="card-body">
+      {% if ewf_hash_coverage is none %}
+      <p>EWF segment coverage is unknown because this case has no recorded catalog inventory.</p>
+      {% elif ewf_hash_coverage %}
+      <p>EWF counts reflect files observed and hashed during cataloging. Sequence gaps are bounded by the highest observed segment ordinal. Acquisition completeness is unverified.</p>
+      <ul>
+      {% for group in ewf_hash_coverage %}
+        <li><span class="mono">{{ group.anchor }}</span> &mdash; {{ group.hashed }} of {{ group.observed }} observed segment files hashed.
+          {% if group.missing_ranges or group.duplicate_ordinals or group.failed_files or group.discovery_failures %}
+          <ul>
+            {% if group.missing_ranges %}<li>Missing segment ordinals{% for start, end in group.missing_ranges %} {{ start }}{% if end != start %}&ndash;{{ end }}{% endif %}{{ "," if not loop.last }}{% endfor %}.</li>{% endif %}
+            {% if group.duplicate_ordinals %}<li>Duplicate segment ordinals {{ group.duplicate_ordinals | join(", ") }}.</li>{% endif %}
+            {% for path in group.failed_files %}<li>Hash failed for <span class="mono">{{ path }}</span>.</li>{% endfor %}
+            {% for path in group.discovery_failures %}<li>Segment discovery could not inspect <span class="mono">{{ path }}</span>.</li>{% endfor %}
+          </ul>
+          {% endif %}
+        </li>
+      {% endfor %}
+      </ul>
+      {% endif %}
+      <p>{% if evidence_integrity %}{{ evidence_integrity | length }} files have recorded digests.{% else %}This case has no recorded file hashes.{% endif %}</p>
     </div>
   </div>
+  {% if evidence_integrity %}
   <div class="card">
     <table class="data-table">
       <thead><tr><th>File</th><th>SHA-256</th><th>Size</th></tr></thead>
       <tbody>
         {% for e in evidence_integrity %}
         <tr>
-          <td class="mono" style="font-size:0.75rem;">{{ e.file_path | basename }}</td>
+          <td class="mono" style="font-size:0.75rem;">{{ e.file_path }}</td>
           <td class="mono" style="font-size:0.72rem;user-select:all;">{{ e.sha256 }}</td>
           <td>{{ e.size_bytes | filesizeformat }}</td>
         </tr>
@@ -803,8 +829,8 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       </tbody>
     </table>
   </div>
+  {% endif %}
 </div>
-{% endif %}
 
 <!-- ==================== NARRATIVE REPORT ==================== -->
 {% if narrative_html %}
@@ -814,6 +840,9 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
     <div class="subtitle">Case <span class="mono">{{ case_id }}</span></div>
   </div>
   <div class="report-narrative">
+    {% for issue in narrative_issues %}
+    <p role="alert"><strong>Narrative review:</strong> {{ issue }}</p>
+    {% endfor %}
     {{ narrative_html | safe }}
   </div>
 </div>
@@ -900,11 +929,6 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
     </div>
     <div class="finding-body">
       <div class="finding-desc">{{ f.description_html | safe }}</div>
-      <div class="evidence-strength">
-        <span>Evidence strength:</span>
-        <div class="evidence-strength-bar"><div class="evidence-strength-fill" style="width:{{ [f.evidence_refs | length * 20, 100] | min }}%"></div></div>
-        <span>{{ f.evidence_refs | length }} ref{{ 's' if f.evidence_refs | length != 1 }}</span>
-      </div>
       {% if related_titles.get(f.finding_id) %}
       <div class="finding-related">
         <span style="font-size:0.7rem;color:var(--text-dim);margin-right:0.3rem;">Related:</span>
@@ -936,7 +960,7 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       <div class="finding-meta-bar">
         {% if f.event_time_start %}<div><strong>Time:</strong> {{ f.event_time_start }}{% if f.event_time_end %} &mdash; {{ f.event_time_end }}{% endif %}</div>{% endif %}
         <div><strong>Sources:</strong> {{ f.sources | join(', ') }}</div>
-        <div><strong>Evidence Refs:</strong> {{ f.evidence_refs | join(', ') }}</div>
+        <div><strong>Evidence Refs:</strong> {% for ref in f.evidence_refs %}{{ ref }}{% if ref in citation_notes %} ({{ citation_notes[ref] }}){% endif %}{{ ', ' if not loop.last }}{% endfor %}</div>
         {% if f.mitre_attack_ids %}<div><strong>ATT&amp;CK:</strong> {% for tid in f.mitre_attack_ids %}<a href="{{ tid | attack_url }}" target="_blank" rel="noopener" style="color:var(--info)">{{ tid }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
       </div>
     </div>
@@ -1351,7 +1375,7 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
     {% else %}<p class="text-muted">No audit entries available.</p>{% endif %}
   </div>
   <div class="tab-pane" id="audit-provenance">
-    <p class="text-muted mb-1">Each finding traces back to the specific tool calls that produced the supporting evidence.</p>
+    <p class="text-muted mb-1">These are the tool calls cited by saved findings. Review the cited results and reference warnings.</p>
     {% for pc in provenance_chains %}
     <div class="prov-finding" id="prov_{{ pc.finding_id }}">
       <div class="prov-header" onclick="this.parentElement.classList.toggle('open')">
@@ -1365,6 +1389,7 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
           <div class="prov-num">{{ loop.index }}</div>
           <div class="prov-detail">
             <div class="prov-tool-name">{{ ev.tool_name }}</div>
+            {% if ev.tool_call_id in citation_notes %}<div>{{ citation_notes[ev.tool_call_id] }}</div>{% endif %}
             {% if ev.params %}<div class="prov-params">{{ ev.params | tojson(indent=0) | truncate(120, True) }}</div>{% endif %}
           </div>
           <div class="prov-ts">

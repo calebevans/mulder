@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -20,14 +21,18 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mulder.dirroot import detect_collection
 from mulder.extractors.classifier import ClassifiedEvidence
+from mulder.extractors.ewf import discover_ewf_segments, is_ewf_symlink
 from mulder.extractors.optical import probe_optical
 from mulder.linuxvol import probe, route
+from mulder.models import EWFHashCoverage
 from mulder.path_policy import PathPolicyError, resolve_allowed_path
 from mulder.patterns import EXTRACTION_MARKER, case_extract_dir
 from mulder.server.app import (
@@ -42,6 +47,9 @@ from mulder.server.app import (
 )
 from mulder.server.helpers import error_response, hash_output, make_tool_call_id
 from mulder.server.tool_access import ALL_ROLES, Role, tool_access
+
+if TYPE_CHECKING:
+    from mulder.db import CaseDB
 
 try:
     import fcntl
@@ -144,7 +152,11 @@ def scan_evidence(
         "replace": replace,
     }
 
-    ev_path = Path(evidence_path).expanduser().resolve()
+    ev_path = Path(evidence_path).expanduser()
+    if is_ewf_symlink(ev_path):
+        ev_path = ev_path.parent.resolve() / ev_path.name
+    else:
+        ev_path = ev_path.resolve()
 
     if not ev_path.exists():
         return error_response(
@@ -208,43 +220,82 @@ def scan_evidence(
     return result
 
 
-def _hash_and_register_evidence(manifest: list[dict[str, object]]) -> list[str]:
-    """Hash each evidence file and register it for chain of custody.
+def _digest_evidence_file(path: Path, *, segment: bool) -> dict[str, object]:
+    """Hash one regular file; do not follow replacement symlinks for EWF segments."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if segment:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    digest = hashlib.sha256()
+    size = 0
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("Evidence path is no longer a regular file")
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+            size += len(chunk)
+        after = os.fstat(stream.fileno())
+    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+        size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ):
+        raise OSError("Evidence file changed during hashing")
+    return {"file_path": str(path), "sha256": digest.hexdigest(), "size_bytes": size}
 
-    Returns:
-        List of file paths that failed to hash.
-    """
-    import hashlib as _hashlib
 
-    from mulder.server.app import get_ctx, has_ctx
-
-    if not has_ctx():
-        return []
-    ctx = get_ctx()
+def _hash_and_register_evidence(
+    db: CaseDB,
+    manifest: list[dict[str, object]],
+) -> tuple[list[str], list[EWFHashCoverage]]:
+    """Hash each physical path once and store coverage with the digests."""
+    files: dict[Path, dict[str, object]] = {}
     failed_files: list[str] = []
-    for item in manifest:
-        fp = Path(str(item.get("path", "")))
-        if not fp.is_file():
-            continue
+    attempted: set[Path] = set()
+    coverage: list[EWFHashCoverage] = []
+
+    def record(path: Path, *, segment: bool) -> None:
+        if path in attempted:
+            return
+        attempted.add(path)
         try:
-            h = _hashlib.sha256()
-            size = 0
-            with open(fp, "rb") as f:
-                while True:
-                    chunk = f.read(65536)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-                    size += len(chunk)
-            ctx.db.register_evidence_file(
-                file_path=str(fp),
-                sha256=h.hexdigest(),
-                size_bytes=size,
+            files[path] = _digest_evidence_file(path, segment=segment)
+        except OSError as exc:
+            logger.warning("Failed to hash evidence file %s: %s", path, exc)
+            failed_files.append(str(path))
+
+    for item in manifest:
+        path = Path(str(item["path"]))
+        if item["artifact_type"] != "disk_image" or path.suffix.lower() != ".e01":
+            if path.is_file():
+                record(path, segment=False)
+            continue
+
+        segments, discovery_failures = discover_ewf_segments(path)
+        for _, segment_path in segments:
+            record(segment_path, segment=True)
+        ordinals = Counter(number for number, _ in segments)
+        numbers = sorted(ordinals)
+        unrecorded = [
+            str(segment_path) for _, segment_path in segments if segment_path not in files
+        ]
+        coverage.append(
+            EWFHashCoverage(
+                anchor=str(path),
+                observed=len(segments),
+                hashed=len(segments) - len(unrecorded),
+                missing_ranges=[
+                    (left + 1, right - 1)
+                    for left, right in zip(numbers, numbers[1:], strict=False)
+                    if right > left + 1
+                ],
+                duplicate_ordinals=[number for number in numbers if ordinals[number] > 1],
+                failed_files=unrecorded,
+                discovery_failures=discovery_failures,
             )
-        except Exception as exc:
-            logger.warning("Failed to hash evidence file %s: %s", fp, exc)
-            failed_files.append(str(fp))
-    return failed_files
+        )
+    db.record_catalog_hashes(list(files.values()), coverage)
+    return failed_files, coverage
 
 
 def _manifest_entry(item: ClassifiedEvidence) -> dict[str, object]:
@@ -320,22 +371,31 @@ def _scan_evidence_inner(ev_path: Path, case_id: str, replace: bool) -> dict[str
 
     result = create_case(case_id, str(ev_path), replace=replace)
 
-    if isinstance(result, dict) and result.get("status") == "case_exists":
-        result["evidence_tree"] = "\n".join(tree_lines)
-        result["type_summary"] = type_counts
-        result["total_items"] = len(manifest)
+    if isinstance(result, dict):
+        if result.get("status") == "case_exists":
+            result["evidence_tree"] = "\n".join(tree_lines)
+            result["type_summary"] = type_counts
+            result["total_items"] = len(manifest)
+            if has_ctx():
+                saved_coverage = get_ctx().db.get_case_metadata().ewf_hash_coverage
+                result["ewf_hash_coverage"] = (
+                    [group.model_dump() for group in saved_coverage]
+                    if saved_coverage is not None
+                    else None
+                )
         return result
 
-    if isinstance(result, dict) and result.get("status") == "error":
-        return result
-
-    failed_files = _hash_and_register_evidence(list(manifest))
+    failed_files, coverage = _hash_and_register_evidence(result.db, manifest)
 
     archive_count = type_counts.get("compressed_archive", 0)
     message = (
         f"Case '{case_id}' created. Found {len(manifest)} evidence item(s). "
-        "Evidence hashing complete for chain of custody."
+        "Recorded SHA-256 digests for files successfully read during cataloging."
     )
+    if coverage:
+        message += (
+            " EWF hash coverage describes observed files. Acquisition completeness is unverified."
+        )
     if failed_files:
         message += f" WARNING: {len(failed_files)} file(s) failed to hash."
     if type_counts.get("triage_collection"):
@@ -360,6 +420,7 @@ def _scan_evidence_inner(ev_path: Path, case_id: str, replace: bool) -> dict[str
         "evidence_tree": "\n".join(tree_lines),
         "type_summary": type_counts,
         "total_items": len(manifest),
+        "ewf_hash_coverage": [group.model_dump() for group in coverage],
         "message": message,
     }
     if failed_files:

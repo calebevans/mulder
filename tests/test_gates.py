@@ -17,15 +17,12 @@ from mulder.orchestrator.gates import (
 
 
 class TestValidateReport:
-    """The report gate keys on the report file, not on the tool having been called (#211)."""
+    """The gate receives the verified outcome for this run and snapshot."""
 
-    def test_passes_when_report_exists(self, tmp_path: Path) -> None:
-        report = tmp_path / "case.report.md"
-        report.write_text("# Report")
-        assert validate_report(["open_case", "finalize_report"], report).passed
+    def test_passes_for_verified_report(self) -> None:
+        assert validate_report(["open_case", "finalize_report"], True).passed
 
-    def test_fails_when_called_but_refused(self, tmp_path: Path) -> None:
-        """The benchmark defect: finalize_report called, readiness refused, no file."""
+    def test_fails_when_called_but_refused(self) -> None:
         readiness = {
             "ready_to_finalize": False,
             "gates": [
@@ -33,28 +30,22 @@ class TestValidateReport:
                 {"name": "source_coverage", "passed": False, "detail": "cited 3 of 40 sources"},
             ],
         }
-        result = validate_report(["finalize_report"], tmp_path / "case.report.md", readiness)
+        result = validate_report(["finalize_report"], False, readiness)
         assert not result.passed
         assert "source_coverage: cited 3 of 40 sources" in result.gaps[0]
         assert "minimum_findings" not in result.gaps[0]
 
-    def test_refused_without_readiness_points_at_check(self, tmp_path: Path) -> None:
-        result = validate_report(["finalize_report"], tmp_path / "case.report.md", None)
+    def test_refused_without_readiness_points_at_check(self) -> None:
+        result = validate_report(["finalize_report"], False, None)
         assert not result.passed
         assert "check_finalize_readiness" in result.gaps[0]
 
-    def test_fails_when_finalize_report_never_called(self, tmp_path: Path) -> None:
-        result = validate_report(["open_case"], tmp_path / "case.report.md")
+    def test_fails_when_finalize_report_never_called(self) -> None:
+        result = validate_report(["open_case"], False)
         assert not result.passed
         assert result.gaps == [
             "The report was not finalized. Call finalize_report to generate it."
         ]
-
-    def test_stale_report_from_an_earlier_run_does_not_count(self, tmp_path: Path) -> None:
-        report = tmp_path / "case.report.md"
-        report.write_text("# Old")
-        old = report.stat().st_mtime
-        assert not validate_report(["finalize_report"], report, started_at=old + 60).passed
 
 
 class TestValidateCatalog:

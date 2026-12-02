@@ -260,8 +260,9 @@ from mulder.server.tools.phone import _try_sqlcipher
 
 lines, error = _try_sqlcipher(cases / 'encrypted.sqlite', ['container-test'])
 assert not error and 'synthetic ciphertext' in lines, (lines, error)
-report = write_case_report({CASE_ID!r}, cases, stem='{"mcp" if is_lean else "full"}')
+report = write_case_report({CASE_ID!r}, cases)
 assert report.sources == 1, report
+assert "offline rendering, without finalization" in report.markdown.read_text()
 assert 'logs.syslog' in report.markdown.read_text()
 assert report.html is not None and 'fixturelogin' in report.html.read_text()
 """,

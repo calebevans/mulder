@@ -1,19 +1,24 @@
 # Mulder Investigation Report
 
 {% if incomplete -%}
-> **INCOMPLETE INVESTIGATION: THIS IS A PARTIAL REPORT.** `mulder investigate`
-> ended without finalizing a report, so this one was rendered from the case
-> database as it stood.
+> **INCOMPLETE INVESTIGATION: THIS IS A PARTIAL REPORT.**
+> This run did not leave a verified final report for this case revision.
+> This export shows the saved case database.
 >
 {% for line in incomplete -%}
 > - {{ line }}
 {% endfor -%}
 >
-> The findings below were saved before the run stopped. This report has not
-> passed the finalize gates (minimum findings, timestamp coverage, coverage
-> audits, submitted narrative), and the phases listed as not completed did not
-> review these findings. Evidence the run did not reach was not examined: a
-> finding that is absent here is not a clean result.
+> This partial export has not passed the finalize gates. Review the
+> unfinished phases and systems before relying on its conclusions.
+> Where evidence was not examined, an absent finding is not a clean result.
+
+{% endif -%}
+{% if report_provenance -%}
+> **Report provenance**
+{% for line in report_provenance -%}
+> {{ line | e }}
+{% endfor %}
 
 {% endif -%}
 **Case:** {{ case_id }}
@@ -51,26 +56,26 @@ findings about these systems says nothing about them.
 
 ## Forensic Soundness and Evidence Integrity
 
-Analysis was executed via a read-only Model Context Protocol (MCP) server
-mapped to the SANS SIFT toolchain. The MCP architecture enforces structural
-evidence protection: original evidence files were mounted as read-only
-volumes, all tool interactions are typed functions (no shell access), and
-every finding is validated against the append-only audit log before
-acceptance.
+Findings are saved case records. Audit references identify logged tool calls
+and can help a reviewer trace evidence. Reference checks do not establish
+that the calls substantiate a claim.
+
 {% if evidence_integrity %}
-SHA-256 hashes were computed at ingestion for {{ evidence_integrity | length }}
-original evidence file{{ '' if evidence_integrity | length == 1 else 's' }} and
-recorded in the case database.
+The case database contains SHA-256 hashes for {{ evidence_integrity | length }}
+file{{ '' if evidence_integrity | length == 1 else 's' }}.
 {% endif %}
-{{ total_tool_calls }} tool calls were executed across {{ sources | length }}
-indexed sources over the course of the investigation, with full provenance
-tracking via append-only JSONL audit log.
+Tool calls recorded in the available JSONL audit log: {{ total_tool_calls }}.
+Indexed sources: {{ sources_list | length }}.
 
 {% if narrative %}
 
 ---
 
 ## Investigation Report
+
+{% for issue in narrative_issues -%}
+> **Narrative review:** {{ issue | e }}
+{% endfor %}
 
 {{ narrative }}
 {% endif %}
@@ -83,7 +88,7 @@ tracking via append-only JSONL audit log.
 |---|---|
 | Findings | **{{ finding_count }}** ({{ confirmed_count }} confirmed, {{ inference_count }} inference) |
 | Severity | {{ critical_count }} critical, {{ high_count }} high, {{ medium_count }} medium, {{ low_count }} low, {{ info_count }} info |
-| Sources | {{ sources | length }} evidence sources across {{ total_tool_calls }} tool calls |
+| Indexed sources | {{ sources_list | length }} |
 {% if negative_count %}| Ruled Out | {{ negative_count }} hypotheses tested and rejected |
 {% endif %}
 {% if cut_short %}
@@ -105,17 +110,41 @@ Earlier records dropped: {{ cut_short_dropped }}. Only the {{ cut_short | length
 - `{{ c.label | replace("`", "'") }}` (recorded {{ c.recorded_at }})
 {% endfor %}
 {% endif %}
-{% if evidence_integrity %}
 ---
 
 ## Evidence Hashes
 
-SHA-256 hashes recorded at ingestion. Verify with `sha256sum <file>`.
+Compare individual SHA-256 digests with `sha256sum <file>`.
 
+{% if ewf_hash_coverage is none %}
+EWF segment coverage is unknown because this case has no recorded catalog inventory.
+{% elif ewf_hash_coverage %}
+EWF counts reflect files observed and hashed during cataloging. Sequence gaps are bounded by the highest observed segment ordinal. Acquisition completeness is unverified.
+
+{% for group in ewf_hash_coverage %}
+- {{ group.anchor | e }} — {{ group.hashed }} of {{ group.observed }} observed segment files hashed.
+{% if group.missing_ranges %}
+  - Missing segment ordinals{% for start, end in group.missing_ranges %} {{ start }}{% if end != start %}–{{ end }}{% endif %}{{ "," if not loop.last }}{% endfor %}.
+{% endif %}
+{% if group.duplicate_ordinals %}
+  - Duplicate segment ordinals {{ group.duplicate_ordinals | join(", ") }}.
+{% endif %}
+{% for path in group.failed_files %}
+  - Hash failed for {{ path | e }}.
+{% endfor %}
+{% for path in group.discovery_failures %}
+  - Segment discovery could not inspect {{ path | e }}.
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+{% if evidence_integrity %}
 | File | SHA-256 | Size |
 |------|---------|------|
-{% for e in evidence_integrity %}| {{ e.file_path | basename }} | `{{ e.sha256 }}` | {{ e.size_bytes | filesizeformat }} |
+{% for e in evidence_integrity %}| {{ e.file_path | e | replace("|", "&#124;") | replace("\n", " ") | replace("\r", " ") }} | `{{ e.sha256 }}` | {{ e.size_bytes | filesizeformat }} |
 {% endfor %}
+{% else %}
+This case has no recorded file hashes.
 {% endif %}
 
 ---
@@ -183,7 +212,7 @@ Each question the investigation asked, how it was resolved, and the findings the
 | **Confidence** | {{ finding.confidence }} |
 {% if finding.event_time_start %}| **Time** | {{ finding.event_time_start }}{% if finding.event_time_end %} to {{ finding.event_time_end }}{% endif %} |
 {% endif %}| **Sources** | {{ finding.sources | join(", ") }} |
-| **Evidence Refs** | {{ finding.evidence_refs | join(", ") }} |
+| **Evidence Refs** | {% for ref in finding.evidence_refs %}{{ ref }}{% if ref in citation_notes %} ({{ citation_notes[ref] }}){% endif %}{{ ", " if not loop.last }}{% endfor %} |
 {% if finding.mitre_attack_ids %}| **ATT&CK** | {% for tid in finding.mitre_attack_ids %}[{{ tid }}]({{ tid | attack_url }}){% if not loop.last %}, {% endif %}{% endfor %} |
 {% endif %}
 

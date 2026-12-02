@@ -495,8 +495,14 @@ def check_finalize_readiness() -> dict[str, object]:
     sources = ctx.db.get_sources()
     audit_summary = ctx.audit.summary()
 
+    _, finding_revision, narrative_revision = ctx.db.report_revisions()
     gate_results = _evaluate_finalize_gates(
-        findings, case_metadata, sources, audit_summary, ctx.db.get_questions()
+        findings,
+        case_metadata,
+        sources,
+        audit_summary,
+        ctx.db.get_questions(),
+        (finding_revision, narrative_revision),
     )
     all_passed = all(g["passed"] for g in gate_results)
 
@@ -634,8 +640,14 @@ def get_investigation_summary() -> dict[str, object]:
     audit_summary = ctx.audit.summary()
     questions = ctx.db.get_questions()
 
+    _, finding_revision, narrative_revision = ctx.db.report_revisions()
     gate_results = _evaluate_finalize_gates(
-        findings, case_metadata, sources, audit_summary, questions
+        findings,
+        case_metadata,
+        sources,
+        audit_summary,
+        questions,
+        (finding_revision, narrative_revision),
     )
     all_passed = all(g["passed"] for g in gate_results)
     blockers: list[str] = [f"{g['name']}: {g['detail']}" for g in gate_results if not g["passed"]]

@@ -40,11 +40,12 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateTable
 
 from mulder.cut_short import dropped_count
-from mulder.models import CaseMetadataRow, Finding, Question, SourceRow, WindowRow
+from mulder.models import CaseMetadataRow, EWFHashCoverage, Finding, Question, SourceRow, WindowRow
 
 _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
+_EWF_HASH_COVERAGE_KEY = "catalog_ewf_hash_coverage"
 
 metadata = MetaData()
 
@@ -153,6 +154,53 @@ questions_t = Table(
     Column("reason", Text),
     Column("recorded_at", Text, nullable=False),
 )
+
+report_revisions_t = Table(
+    "report_revisions",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("snapshot", Integer, nullable=False),
+    Column("findings", Integer, nullable=False),
+    Column("narrative", Integer),
+)
+
+report_attempts_t = Table(
+    "report_attempts",
+    metadata,
+    Column("sequence", Integer, primary_key=True),
+    Column("attempt_id", Text, nullable=False, unique=True),
+    Column("run_id", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("detail", Text, nullable=False),
+    Column("snapshot", Integer),
+    Column("artifacts", Text),
+    Column("audit_prefix", Text),
+)
+
+
+def _install_report_revisions(conn: Connection) -> None:
+    """Track changes to saved case inputs in the same transactions as the changes."""
+    for table in (report_revisions_t, report_attempts_t):
+        conn.execute(CreateTable(table, if_not_exists=True))
+    conn.execute(text("INSERT OR IGNORE INTO report_revisions VALUES (1, 0, 0, NULL)"))
+    for table_name in (
+        "case_metadata",
+        "findings",
+        "sources",
+        "windows",
+        "evidence_registry",
+        "investigation_questions",
+        "kv_store",
+    ):
+        increment = ", findings = findings + 1" if table_name == "findings" else ""
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            conn.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS report_{table_name}_{op} "
+                f"AFTER {op} ON {table_name} BEGIN "
+                f"UPDATE report_revisions SET snapshot = snapshot + 1{increment} "
+                "WHERE id = 1; END"
+            )
+
 
 _FTS_CREATE = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS windows_fts USING fts5("
@@ -544,6 +592,7 @@ class CaseDB:
             conn.execute(text(_IX_WINDOWS_SOURCE_LINE))
             for statement in _LOG_TABLES_CREATE:
                 conn.execute(text(statement))
+            _install_report_revisions(conn)
             now = datetime.now(UTC).isoformat()
             conn.execute(
                 insert(case_metadata_t).values(
@@ -551,6 +600,14 @@ class CaseDB:
                     ingested_at=now,
                     evidence_root=evidence_root,
                     extractor_versions=json.dumps({}),
+                )
+            )
+            conn.execute(
+                insert(report_attempts_t).values(
+                    attempt_id=uuid4().hex,
+                    run_id="",
+                    status="unattempted",
+                    detail="No finalization call recorded since case creation.",
                 )
             )
         return db
@@ -578,6 +635,7 @@ class CaseDB:
             # IF NOT EXISTS, not a check-then-create: every session's server
             # opens the case, several at once during extraction.
             conn.execute(CreateTable(questions_t, if_not_exists=True))
+            _install_report_revisions(conn)
         return db
 
     def close(self) -> None:
@@ -1115,6 +1173,14 @@ class CaseDB:
         if row is None:
             raise RuntimeError("No case metadata found in database")
 
+        try:
+            coverage = self.get_kv(_EWF_HASH_COVERAGE_KEY)
+        except OperationalError as exc:
+            # Offline reports can open older databases without applying migrations.
+            if "no such table: kv_store" not in str(exc):
+                raise
+            coverage = None
+
         narrative = getattr(row, "narrative", None)
         return CaseMetadataRow(
             case_id=row.case_id,
@@ -1122,7 +1188,101 @@ class CaseDB:
             evidence_root=row.evidence_root,
             extractor_versions=json.loads(row.extractor_versions),
             narrative=narrative,
+            ewf_hash_coverage=json.loads(coverage) if coverage is not None else None,
         )
+
+    def report_revisions(self) -> tuple[int, int, int | None]:
+        """Return the case, findings and captured narrative revisions, or legacy defaults."""
+        with self._engine.connect() as conn:
+            try:
+                row = conn.execute(
+                    select(
+                        report_revisions_t.c.snapshot,
+                        report_revisions_t.c.findings,
+                        report_revisions_t.c.narrative,
+                    )
+                ).one()
+            except OperationalError as exc:
+                if "no such table: report_revisions" not in str(exc.orig):
+                    raise
+                return 0, 0, None
+        return row.snapshot, row.findings, row.narrative
+
+    def record_report_attempt(
+        self,
+        attempt_id: str,
+        run_id: str,
+        status: str,
+        detail: str = "",
+    ) -> None:
+        """Record the start of a run or a finalization call, once per identity."""
+        self.write(
+            lambda conn: conn.execute(
+                insert(report_attempts_t)
+                .prefix_with("OR IGNORE")
+                .values(attempt_id=attempt_id, run_id=run_id, status=status, detail=detail)
+            )
+        )
+
+    def finish_report_attempt(
+        self,
+        attempt_id: str,
+        status: str,
+        detail: str = "",
+        snapshot: int | None = None,
+        artifacts: Mapping[str, str] | None = None,
+        audit_prefix: tuple[int, str] | None = None,
+    ) -> None:
+        """Set an outcome, committing success only if its case snapshot still matches."""
+
+        def finish(conn: Connection) -> None:
+            stmt = update(report_attempts_t).where(report_attempts_t.c.attempt_id == attempt_id)
+            if snapshot is not None:
+                stmt = stmt.where(
+                    select(report_revisions_t.c.snapshot).scalar_subquery() == snapshot
+                )
+            result = conn.execute(
+                stmt.values(
+                    status=status,
+                    detail=detail,
+                    snapshot=snapshot,
+                    artifacts=json.dumps(artifacts) if artifacts else None,
+                    audit_prefix=json.dumps(audit_prefix) if audit_prefix else None,
+                )
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("Case changed during report generation. Retry finalization.")
+
+        self.write(finish)
+
+    def latest_report_attempt(
+        self,
+        run_id: str | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Return the most recent attempt, optionally restricted to one run."""
+        attempts = self.report_attempts(run_id, limit=1)
+        return attempts[0] if attempts else None
+
+    def report_attempts(
+        self,
+        run_id: str | None = None,
+        *,
+        successful: bool = False,
+        limit: int | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Return attempts newest first, with optional run and success filters."""
+        stmt = select(report_attempts_t).order_by(report_attempts_t.c.sequence.desc()).limit(limit)
+        if run_id is not None:
+            stmt = stmt.where(report_attempts_t.c.run_id == run_id)
+        if successful:
+            stmt = stmt.where(report_attempts_t.c.status == "succeeded")
+        with self._engine.connect() as conn:
+            try:
+                return [dict(row) for row in conn.execute(stmt).mappings()]
+            except OperationalError as exc:
+                if "no such table: report_attempts" not in str(exc.orig):
+                    raise
+                return []
 
     def set_narrative(self, narrative: str) -> None:
         """Store or replace the investigation narrative in case metadata."""
@@ -1134,6 +1294,10 @@ class CaseDB:
                     update(case_metadata_t)
                     .where(case_metadata_t.c.case_id == case_id)
                     .values(narrative=narrative)
+                )
+
+                conn.execute(
+                    update(report_revisions_t).values(narrative=report_revisions_t.c.findings)
                 )
 
         self._wq.submit(_do_update)
@@ -1320,6 +1484,29 @@ class CaseDB:
                 )
 
         self._wq.submit(_do_register)
+
+    def record_catalog_hashes(
+        self, files: list[dict[str, object]], coverage: list[EWFHashCoverage]
+    ) -> None:
+        """Commit catalog digests and the matching coverage inventory together."""
+
+        def _record() -> None:
+            now = datetime.now(UTC).isoformat()
+            with self._engine.begin() as conn:
+                conn.execute(
+                    insert(kv_store_t).values(
+                        key=_EWF_HASH_COVERAGE_KEY,
+                        value=json.dumps([group.model_dump() for group in coverage]),
+                        updated_at=now,
+                    )
+                )
+                if files:
+                    conn.execute(
+                        insert(evidence_registry_t),
+                        [{**file, "registered_at": now} for file in files],
+                    )
+
+        self._wq.submit(_record)
 
     def get_evidence_registry(self) -> list[dict[str, object]]:
         """Return all registered evidence files."""

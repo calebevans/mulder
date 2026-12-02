@@ -1,118 +1,152 @@
-"""Render a case's Markdown and HTML reports straight from its database.
-
-Shared by ``mulder report`` and by the partial report ``mulder investigate``
-leaves behind when a run ends without a finalized one. No gates and no MCP
-server: it reads the case database and audit log and writes next to them.
-"""
+"""Shared report writing for finalization, fallback, and offline export."""
 
 from __future__ import annotations
 
+import logging
+import os
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 
 from mulder.audit import AuditLog
 from mulder.db import CaseDB
+from mulder.models import CaseMetadataRow, Finding, Question, SourceRow
+from mulder.report.provenance import report_provenance
 from mulder.report.renderer import ReportRenderer
 
 _MAX_WINDOWS = 50
+logger = logging.getLogger(__name__)
 
 
 class WrittenReport(NamedTuple):
-    """What :func:`write_case_report` wrote, and from how much."""
+    """Paths, counts and provenance for one export."""
 
     markdown: Path
     html: Path | None
     html_error: str
     findings: int
     sources: int
+    provenance: Sequence[str]
+
+
+def render_case_report(
+    db: CaseDB,
+    case_metadata: CaseMetadataRow,
+    findings: list[Finding],
+    sources: list[SourceRow],
+    questions: list[Question],
+    audit: AuditLog,
+    revisions: tuple[int, int, int | None],
+    provenance: Sequence[str],
+    *,
+    kind: str,
+    export_id: str,
+    incomplete: Sequence[str] = (),
+) -> WrittenReport:
+    """Render and publish a unique pair of reports without replacing earlier files."""
+    snapshot, findings_revision, narrative_revision = revisions
+    audit_path = db.db_path.with_suffix(".audit.jsonl")
+    bulk_windows = db.get_capped_windows_by_sources([s.source_name for s in sources], _MAX_WINDOWS)
+    source_windows = {
+        name: [
+            {
+                "line_start": w.line_start,
+                "line_end": w.line_end,
+                "event_time": w.event_time,
+                "raw_text": w.raw_text,
+                "total": total,
+                "truncated": total > _MAX_WINDOWS,
+            }
+            for w in windows
+        ]
+        for name, (windows, total) in bulk_windows.items()
+    }
+    renderer = ReportRenderer()
+    context = renderer.build_context(
+        case_metadata=case_metadata,
+        findings=findings,
+        audit_summary=audit.summary(),
+        audit_log_path=audit_path,
+        audit_entries=audit.snapshot_entries,
+        sources_list=sources,
+        evidence_integrity=db.get_evidence_registry(),
+        source_windows=source_windows,
+        enrichment_windows=[
+            {"raw_text": w.raw_text} for w in db.get_windows_by_source("enrichment.iocs")
+        ],
+        incomplete=incomplete,
+        questions=questions,
+        cut_short=db.get_cut_short(),
+        unanalysed=db.get_unanalysed(),
+        provenance=provenance,
+        narrative_revisions=(findings_revision, narrative_revision),
+    )
+    if db.report_revisions()[0] != snapshot:
+        raise RuntimeError("Case changed during report generation. Retry the export.")
+
+    md_text = renderer._render_markdown(context)
+    html_error = ""
+    try:
+        html_text = renderer._render_html(context)
+    except Exception as exc:
+        logger.warning("HTML report rendering failed", exc_info=True)
+        html_text = None
+        html_error = str(exc) or type(exc).__name__
+
+    root = db.db_path.with_suffix(".reports")
+    root.mkdir(mode=0o700, exist_ok=True)
+    directory = root / f"{kind}-{export_id}"
+    # Stage both formats before exposing either. Each export has its own
+    # directory so a retry or interrupted write cannot replace prior reports.
+    stage = root / f".{directory.name}.tmp"
+    md_name = f"{db.db_path.stem}.report.md"
+    html_name = f"{db.db_path.stem}.report.html"
+    stage.mkdir(mode=0o700)
+    try:
+        for name, content in ((md_name, md_text), (html_name, html_text)):
+            if content is None:
+                continue
+            with (stage / name).open("w", encoding="utf-8") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.rename(stage, directory)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return WrittenReport(
+        directory / md_name,
+        directory / html_name if html_text is not None else None,
+        html_error,
+        len(findings),
+        len(sources),
+        provenance,
+    )
 
 
 def write_case_report(
-    case_id: str, db_dir: Path, incomplete: Sequence[str] = (), stem: str = ""
+    case_id: str,
+    db_dir: Path,
+    incomplete: Sequence[str] = (),
+    *,
+    run_id: str | None = None,
 ) -> WrittenReport:
-    """Write ``<case_id>.report.md`` and ``.report.html`` beside the case database.
-
-    Args:
-        case_id: Case identifier; the database is ``<db_dir>/<case_id>.db``
-            and must exist.
-        db_dir: Directory holding the case database and audit log.
-        incomplete: Lines saying where and why the investigation stopped.
-            When non-empty both reports open with an INCOMPLETE banner.
-        stem: Name the two files ``<stem>.report.md`` and ``.report.html``
-            instead of after the case, to leave an existing report alone.
-
-    Returns:
-        The paths written and the counts rendered. ``html`` is None, with
-        the reason in ``html_error``, when only the Markdown could be
-        rendered.
-    """
-    audit_path = db_dir / f"{case_id}.audit.jsonl"
-    stem = stem or case_id
-
-    with CaseDB(db_dir / f"{case_id}.db") as case_db:
-        case_metadata = case_db.get_case_metadata()
-        findings = case_db.get_findings()
-        sources_list = case_db.get_sources()
-        evidence_integrity = case_db.get_evidence_registry()
-        questions = case_db.get_questions()
-        cut_short = case_db.get_cut_short()
-        unanalysed = case_db.get_unanalysed()
-        audit_summary = AuditLog(audit_path).summary()
-
-        renderer = ReportRenderer()
-
-        md_path = db_dir / f"{stem}.report.md"
-        md_text = renderer.render(
-            case_metadata=case_metadata,
-            findings=findings,
-            audit_summary=audit_summary,
-            audit_log_path=audit_path,
-            sources_list=sources_list,
-            evidence_integrity=evidence_integrity,
+    """Render an offline snapshot or an investigation's incomplete fallback."""
+    with CaseDB(db_dir / f"{case_id}.db") as db:
+        revisions = db.report_revisions()
+        audit = AuditLog(db.db_path.with_suffix(".audit.jsonl"), capture_snapshot=True)
+        return render_case_report(
+            db,
+            db.get_case_metadata(),
+            db.get_findings(),
+            db.get_sources(),
+            db.get_questions(),
+            audit,
+            revisions,
+            report_provenance(db, audit, revisions[0], run_id),
+            kind="partial" if incomplete else "offline",
+            export_id=uuid4().hex,
             incomplete=incomplete,
-            questions=questions,
-            cut_short=cut_short,
-            unanalysed=unanalysed,
         )
-        md_path.write_text(md_text, encoding="utf-8")
-
-        source_names = [s.source_name for s in sources_list]
-        bulk_windows = case_db.get_capped_windows_by_sources(source_names, _MAX_WINDOWS)
-        source_windows: dict[str, list[dict[str, object]]] = {}
-        for sname, (windows, total) in bulk_windows.items():
-            source_windows[sname] = [
-                {
-                    "line_start": w.line_start,
-                    "line_end": w.line_end,
-                    "event_time": w.event_time,
-                    "raw_text": w.raw_text,
-                    "total": total,
-                    "truncated": total > _MAX_WINDOWS,
-                }
-                for w in windows
-            ]
-
-        html_path = db_dir / f"{stem}.report.html"
-        html_error = ""
-        try:
-            html_text = renderer.render_html(
-                case_metadata=case_metadata,
-                findings=findings,
-                audit_summary=audit_summary,
-                audit_log_path=audit_path,
-                sources_list=sources_list,
-                evidence_integrity=evidence_integrity,
-                source_windows=source_windows,
-                incomplete=incomplete,
-                questions=questions,
-                cut_short=cut_short,
-                unanalysed=unanalysed,
-            )
-            html_path.write_text(html_text, encoding="utf-8")
-        except Exception as exc:
-            html_error = str(exc) or type(exc).__name__
-
-    return WrittenReport(
-        md_path, None if html_error else html_path, html_error, len(findings), len(sources_list)
-    )
