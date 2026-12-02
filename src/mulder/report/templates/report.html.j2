@@ -580,9 +580,9 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       <span class="nav-icon">&#9876;</span> ATT&amp;CK
       <span class="nav-badge">{{ mitre_techniques | length }}</span>
     </a>{% endif %}
-    {% if evidence_integrity %}<a class="nav-item" onclick="navigate('integrity')" data-page="integrity">
+    <a class="nav-item" onclick="navigate('integrity')" data-page="integrity">
       <span class="nav-icon">&#9745;</span> Hashes
-    </a>{% endif %}
+    </a>
     <div class="nav-section-label">Evidence</div>
     <a class="nav-item" onclick="navigate('evidence')" data-page="evidence">
       <span class="nav-icon">&#128269;</span> Evidence Browser
@@ -708,7 +708,7 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       Findings are saved case records. Audit references identify logged tool calls
       and can help a reviewer trace evidence. Reference checks do not establish
       that the calls substantiate a claim.
-      {% if evidence_integrity %}SHA-256 hashes were computed at ingestion for {{ evidence_integrity | length }} original evidence file{{ '' if evidence_integrity | length == 1 else 's' }} and recorded in the case database.{% endif %}
+      {% if evidence_integrity %}The case database contains SHA-256 hashes for {{ evidence_integrity | length }} file{{ '' if evidence_integrity | length == 1 else 's' }}.{% endif %}
       {{ total_tool_calls }} tool calls executed across {{ sources | length }} indexed sources as recorded in the available JSONL audit log.
     </div>
   </div>
@@ -784,25 +784,43 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
 </div>
 
 <!-- ==================== EVIDENCE HASHES ==================== -->
-{% if evidence_integrity %}
 <div class="page" id="page-integrity">
   <div class="page-header">
     <h2>Evidence Hashes</h2>
-    <div class="subtitle">SHA-256 hashes recorded at ingestion &mdash; verify with <code>sha256sum &lt;file&gt;</code></div>
+    <div class="subtitle">Compare individual SHA-256 digests with <code>sha256sum &lt;file&gt;</code>.</div>
   </div>
   <div class="card" style="margin-bottom:1.5rem;">
-    <div style="display:flex;align-items:center;gap:1rem;padding:1rem 1.25rem;">
-      <span class="badge" style="background:var(--info-dim);color:var(--info);font-size:0.85rem;padding:0.4rem 0.8rem;">{{ evidence_integrity | length }} FILES</span>
-      <span style="color:var(--text-muted)">Hashes computed during evidence ingestion. Compare against your local copies to confirm integrity.</span>
+    <div class="card-body">
+      {% if ewf_hash_coverage is none %}
+      <p>EWF segment coverage is unknown because this case has no recorded catalog inventory.</p>
+      {% elif ewf_hash_coverage %}
+      <p>EWF counts reflect files observed and hashed during cataloging. Sequence gaps are bounded by the highest observed segment ordinal. Acquisition completeness is unverified.</p>
+      <ul>
+      {% for group in ewf_hash_coverage %}
+        <li><span class="mono">{{ group.anchor }}</span> &mdash; {{ group.hashed }} of {{ group.observed }} observed segment files hashed.
+          {% if group.missing_ranges or group.duplicate_ordinals or group.failed_files or group.discovery_failures %}
+          <ul>
+            {% if group.missing_ranges %}<li>Missing segment ordinals{% for start, end in group.missing_ranges %} {{ start }}{% if end != start %}&ndash;{{ end }}{% endif %}{{ "," if not loop.last }}{% endfor %}.</li>{% endif %}
+            {% if group.duplicate_ordinals %}<li>Duplicate segment ordinals {{ group.duplicate_ordinals | join(", ") }}.</li>{% endif %}
+            {% for path in group.failed_files %}<li>Hash failed for <span class="mono">{{ path }}</span>.</li>{% endfor %}
+            {% for path in group.discovery_failures %}<li>Segment discovery could not inspect <span class="mono">{{ path }}</span>.</li>{% endfor %}
+          </ul>
+          {% endif %}
+        </li>
+      {% endfor %}
+      </ul>
+      {% endif %}
+      <p>{% if evidence_integrity %}{{ evidence_integrity | length }} files have recorded digests.{% else %}This case has no recorded file hashes.{% endif %}</p>
     </div>
   </div>
+  {% if evidence_integrity %}
   <div class="card">
     <table class="data-table">
       <thead><tr><th>File</th><th>SHA-256</th><th>Size</th></tr></thead>
       <tbody>
         {% for e in evidence_integrity %}
         <tr>
-          <td class="mono" style="font-size:0.75rem;">{{ e.file_path | basename }}</td>
+          <td class="mono" style="font-size:0.75rem;">{{ e.file_path }}</td>
           <td class="mono" style="font-size:0.72rem;user-select:all;">{{ e.sha256 }}</td>
           <td>{{ e.size_bytes | filesizeformat }}</td>
         </tr>
@@ -810,8 +828,8 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
       </tbody>
     </table>
   </div>
+  {% endif %}
 </div>
-{% endif %}
 
 <!-- ==================== NARRATIVE REPORT ==================== -->
 {% if narrative_html %}

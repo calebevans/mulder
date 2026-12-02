@@ -754,7 +754,7 @@ def _build_executive_summary_md(
         tool_str = ", ".join(f"{name} ({count})" for name, count in top_tools)
         tool_parts.append(tool_str)
     if evidence_integrity_status == "hashes_recorded":
-        tool_parts.append("SHA-256 hashes recorded for all evidence")
+        tool_parts.append("SHA-256 file hashes recorded")
     if tool_parts:
         lines.append("")
         lines.append("**Tools:** " + ". ".join(tool_parts) + ".")
@@ -1433,6 +1433,7 @@ class ReportRenderer:
             "estimated_input_tokens": audit_summary.estimated_input_tokens,
             "estimated_output_tokens": audit_summary.estimated_output_tokens,
             "evidence_integrity": evidence_integrity or [],
+            "ewf_hash_coverage": case_metadata.ewf_hash_coverage,
             "evidence_integrity_status": _compute_integrity_status(evidence_integrity),
             "related_titles": related_titles,
             "mitre_techniques": mitre_techniques,

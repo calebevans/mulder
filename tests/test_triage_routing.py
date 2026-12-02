@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -65,17 +66,18 @@ def test_the_evidence_directory_may_itself_be_the_collection(tmp_path: Path) -> 
     assert _types(root) == {".": "triage_collection", "memory.raw": "memory_dump"}
 
 
-def test_the_catalog_is_shown_the_layout_and_the_host(tmp_path: Path) -> None:
+def test_the_catalog_is_shown_the_layout_and_the_host(tmp_path: Path, tmp_case_db: CaseDB) -> None:
     root = kape(tmp_path / "k")
 
     entry = _manifest_entry(ClassifiedEvidence(path=root, artifact_type="triage_collection"))
-    with patch.object(case_tools, "create_case", return_value={"status": "created"}):
+    with patch.object(case_tools, "create_case", return_value=SimpleNamespace(db=tmp_case_db)):
         scan = case_tools._scan_evidence_inner(root, "c", replace=False)
 
     assert entry["collection"] == "KAPE target output, host WS-01"
     assert "not a disk image" in str(entry["note"])
     # No file of a directory is hashed, so the message does not say all was.
     assert "1 triage collection(s) are directories and were not hashed" in str(scan["message"])
+    assert tmp_case_db.get_evidence_registry() == []
 
 
 def test_memory_and_crash_dumps_inside_a_collection_stay_evidence(tmp_path: Path) -> None:

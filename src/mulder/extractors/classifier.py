@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mulder.dirroot import MAX_ENTRIES, detect_collection, walk_files
+from mulder.extractors.ewf import direct_ewf_anchor, is_ewf_rollover
 from mulder.extractors.optical import SECTOR, signature_from_vrs
 from mulder.linuxvol import volume_kind
 from mulder.patterns import DISK_IMAGE_EXTS
@@ -441,7 +442,7 @@ class EvidenceClassifier:
             raise FileNotFoundError(f"Evidence path does not exist: {evidence_root}")
 
         if evidence_root.is_file():
-            result = self._classify_file(evidence_root)
+            result = self._classify_file(direct_ewf_anchor(evidence_root) or evidence_root)
             return [result] if result else []
         if is_esxi_bundle(evidence_root):  # the evidence directory is the bundle itself
             return [ClassifiedEvidence(path=evidence_root, artifact_type="esxi_bundle")]
@@ -486,6 +487,28 @@ class EvidenceClassifier:
                 logger.warning("Skipping inaccessible file %s: %s", item, exc)
                 continue
 
+        return self._group_ewf_targets(results)
+
+    @staticmethod
+    def _group_ewf_targets(items: list[ClassifiedEvidence]) -> list[ClassifiedEvidence]:
+        """Keep one target per E01 image, including when rollover looks like another type."""
+        anchors = {
+            item.path.with_suffix("")
+            for item in items
+            if item.artifact_type == "disk_image" and item.path.suffix.lower() == ".e01"
+        }
+        seen: set[Path] = set()
+        results: list[ClassifiedEvidence] = []
+        for item in items:
+            stem = item.path.parent / item.path.stem
+            if stem in anchors:
+                if item.artifact_type == "disk_image" and item.path.suffix.lower() == ".e01":
+                    if stem in seen:
+                        continue
+                    seen.add(stem)
+                elif is_ewf_rollover(item.path):
+                    continue
+            results.append(item)
         return results
 
     def _collection_items(self, path: Path) -> list[ClassifiedEvidence]:
@@ -511,7 +534,7 @@ class EvidenceClassifier:
             found = self._classify_file(Path(stored))
             if found is not None and found.artifact_type == "memory_dump":
                 items.append(found)
-        return items
+        return self._group_ewf_targets(items)
 
     def _is_excluded(self, item: Path, evidence_root: Path) -> bool:
         """Check user-supplied --exclude glob patterns."""
@@ -598,6 +621,8 @@ class EvidenceClassifier:
         if ext == ".raw":
             return ClassifiedEvidence(path=path, artifact_type="memory_dump")
 
+        if ext == ".e01" and (path.is_symlink() or not path.is_file()):
+            return None
         if ext in DISK_IMAGE_EXTS:
             return ClassifiedEvidence(path=path, artifact_type="disk_image")
 

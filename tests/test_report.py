@@ -266,7 +266,7 @@ class TestRenderAll:
         assert len(html_text) > 0
         assert "dual" in html_text
 
-    def test_evidence_integrity_sentence_counts_original_files(self, tmp_path: Path) -> None:
+    def test_evidence_integrity_sentence_counts_registry_files(self, tmp_path: Path) -> None:
         renderer = ReportRenderer()
         meta = CaseMetadataRow(
             case_id="integrity",
@@ -289,16 +289,17 @@ class TestRenderAll:
         md_text, html_text, _pdf = renderer.render_all(
             meta, [], summary, audit_path, evidence_integrity=one, generate_pdf=False
         )
+        assert "Audit references identify logged tool calls" in html_text
+        assert "every finding is validated" not in html_text
         for text in (md_text, html_text):
-            assert "1 evidence files" not in text
-            assert "for 1\noriginal evidence file and" in text or (
-                "for 1 original evidence file and" in text
-            )
+            assert "SHA-256 hashes for 1 file." in " ".join(text.split())
+            assert "EWF segment coverage is unknown" in text
 
-        md_text, _html, _pdf = renderer.render_all(
+        md_text, html_text, _pdf = renderer.render_all(
             meta, [], summary, audit_path, evidence_integrity=one * 2, generate_pdf=False
         )
-        assert "original evidence files and" in md_text
+        for text in (md_text, html_text):
+            assert "SHA-256 hashes for 2 files." in " ".join(text.split())
 
 
 class TestSourceCountReconciliation:
