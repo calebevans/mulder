@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 
 from mulder.dirroot import detect_collection
 from mulder.extractors.classifier import ClassifiedEvidence
-from mulder.extractors.ewf import discover_ewf_segments
+from mulder.extractors.ewf import discover_ewf_segments, is_ewf_symlink
 from mulder.extractors.optical import probe_optical
 from mulder.linuxvol import probe, route
 from mulder.models import EWFHashCoverage
@@ -152,7 +152,11 @@ def scan_evidence(
         "replace": replace,
     }
 
-    ev_path = Path(evidence_path).expanduser().resolve()
+    ev_path = Path(evidence_path).expanduser()
+    if is_ewf_symlink(ev_path):
+        ev_path = ev_path.parent.resolve() / ev_path.name
+    else:
+        ev_path = ev_path.resolve()
 
     if not ev_path.exists():
         return error_response(

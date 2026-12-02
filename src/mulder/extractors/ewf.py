@@ -45,12 +45,46 @@ def _has_segment_header(path: Path, number: int) -> bool:
 def is_ewf_rollover(path: Path) -> bool:
     """Identify a confirmed alphabetic continuation despite extension collisions."""
     number = _segment_number(path.suffix)
-    if number is None or number < _FIRST_ALPHA_ORDINAL or path.is_symlink():
+    if number is None or number < _FIRST_ALPHA_ORDINAL:
         return False
     try:
         return _has_segment_header(path, number)
     except OSError:
         return False
+
+
+def is_ewf_symlink(path: Path) -> bool:
+    """Identify links to EWF files and links named as part of an anchored image."""
+    if not path.is_symlink():
+        return False
+    number = _segment_number(path.suffix)
+    if number is not None and number < _FIRST_ALPHA_ORDINAL:
+        return True
+    try:
+        if number is not None and _sibling_anchors(path):
+            return True
+        target = path.resolve(strict=True)
+        target_number = _segment_number(target.suffix)
+        return (
+            (target_number is not None and target_number < _FIRST_ALPHA_ORDINAL)
+            or is_ewf_rollover(target)
+            or (number is not None and _has_segment_header(target, number))
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def _sibling_anchors(path: Path) -> list[Path]:
+    anchors: list[Path] = []
+    for sibling in path.parent.iterdir():
+        if sibling.stem != path.stem or sibling.suffix.lower() != ".e01":
+            continue
+        try:
+            if stat.S_ISREG(sibling.stat(follow_symlinks=False).st_mode):
+                anchors.append(sibling)
+        except OSError:
+            continue
+    return sorted(anchors)
 
 
 def direct_ewf_anchor(path: Path) -> Path | None:
@@ -61,14 +95,7 @@ def direct_ewf_anchor(path: Path) -> Path | None:
     if number >= _FIRST_ALPHA_ORDINAL and not is_ewf_rollover(path):
         return None
     try:
-        anchors = sorted(
-            p
-            for p in path.parent.iterdir()
-            if p.stem == path.stem
-            and p.suffix.lower() == ".e01"
-            and not p.is_symlink()
-            and p.is_file()
-        )
+        anchors = _sibling_anchors(path)
         if anchors:
             return anchors[0]
     except OSError:
@@ -89,7 +116,7 @@ def discover_ewf_segments(anchor: Path) -> tuple[list[tuple[int, Path]], list[st
         if path == anchor or path.stem != anchor.stem:
             continue
         number = _segment_number(path.suffix)
-        if number is None or path.is_symlink():
+        if number is None:
             continue
         try:
             if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
