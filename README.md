@@ -83,14 +83,14 @@ docker run --rm -i \
   --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
   --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e ANTHROPIC_API_KEY \
-  ghcr.io/calebevans/mulder:1.6.3 mulder investigate /evidence my-case-id
+  ghcr.io/calebevans/mulder:1.6.4 mulder investigate /evidence my-case-id
 ```
 
 See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#running-a-container) for Vertex AI, Bedrock, and disk operations that need FUSE.
 
 ### Use as an MCP server
 
-Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.3 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#mcp-only-image) provides a smaller stdio launcher.
+Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.4 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#mcp-only-image) provides a smaller stdio launcher.
 
 ### Case Briefing (Optional)
 
