@@ -52,23 +52,34 @@ digest are placeholders. The publication workflow uses the rendered artifact.
 ### Validate a release
 
 1. Confirm control of the `calebevans` Registry namespace and link the public
-   GHCR package to `calebevans/mulder`. Use a protected stable release tag
-   whose version matches `src/mulder/__init__.py`.
-2. Obtain the lean **index** digest from the completed release. Confirm the
+   GHCR package to `calebevans/mulder`. Enable GitHub immutable releases
+   before publishing the stable release. Its tag must point to a commit on
+   protected `main`, and its version must match `src/mulder/__init__.py`.
+   Repository release immutability is currently disabled, and existing
+   mutable releases do not qualify. [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+2. After the lean producer workflow is present in the published release tag,
+   dispatch it from that tag with lean publishing enabled:
+
+   ```bash
+   gh workflow run release.yml --repo calebevans/mulder --ref vX.Y.Z \
+     -f tag=vX.Y.Z -f publish_mcp=true
+   ```
+
+   Use the same actual tag for `--ref` and `tag`. Obtain the lean **index**
+   digest from the completed run. Confirm the
    exact version tag resolves to it with
    `docker buildx imagetools inspect ghcr.io/calebevans/mulder-mcp:X.Y.Z`.
 3. Run **Publish to MCP Registry** on protected `main` with the release tag
    and index digest. Leave `manifest_sha256` empty for validation only.
 
-The workflow checks the published GitHub release and source commit, reads the
+The workflow checks the immutable release attestation and proves the tagged
+commit belongs to protected `main` before checking image provenance. It reads the
 version tag and digest anonymously from GHCR, and checks both Linux image
 configs for the Registry ownership label and matching OCI source, version,
 and revision labels. It verifies the signed index subject against the
-`Release` workflow and the release tag and commit. A rebuild dispatched from
-`main` can produce provenance for the branch ref. Use the original release
-run or another artifact with valid provenance for the release tag.
+`Release` workflow and the release tag and commit.
 
-Download the `mcp-registry-review` artifact. It contains `server.json`,
+Download the `mcp-registry-review-1` artifact from the first attempt. It contains `server.json`,
 `server.sha256`, `release.json` with the tag, commit and platform digests,
 `provenance.json`, `docker-argv.json` with a launch example, and the
 publisher validation log. The workflow uses a checksum-pinned copy of the
@@ -86,14 +97,21 @@ uv run --no-project --with jsonschema==4.26.0 python scripts/render-mcp-registry
 
 ### Approve submission
 
-Configure the `mcp-registry-publish` GitHub environment with a required
-maintainer reviewer, deployment limited to protected `main`, and bypass
-disabled. Confirm the protected release tag and review the manifest checksum,
+Create the `mcp-registry-publish` GitHub environment with at least one named
+maintainer account as a required reviewer. Limit deployment to protected
+`main` and disable administrator bypass in the environment settings. GitHub's
+review history API exposes approval records by run ID and omits the run attempt
+and the environment's bypass setting. The publish job checks for an explicit
+approval by a configured reviewer of the same environment ID. [GitHub review history API](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)
+
+Confirm the immutable release tag and review the manifest checksum,
 namespace, release commit/version, index and both child digests, provenance,
 and launch arguments. Dispatch the same workflow with the same tag and index
-digest and set `manifest_sha256` to the reviewed checksum. Approve the
-production job after confirming the review artifact matches. That job uses
-GitHub OIDC and the validated file.
+digest and set `manifest_sha256` to the reviewed checksum. In **Review
+deployments**, select the production environment and approve with the exact
+comment printed in the run summary, `Approve MCP Registry RUN_ID sha256:MANIFEST_SHA256`.
+The publish job verifies that approval and the downloaded manifest checksum
+before GitHub OIDC login. Start a fresh dispatch for each submission attempt.
 
 The publication job checks for the exact version before and after submission.
 A matching active record is success. Different content, deletion, or

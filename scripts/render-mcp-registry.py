@@ -22,6 +22,7 @@ NAME = "io.github.calebevans/mulder"
 SCHEMA = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
 SCHEMA_HASH = "3fba09590c99f61735d234822279f4223fab9e300c0a81e81c91ab62a4114de0"
 REGISTRY = "https://registry.modelcontextprotocol.io"
+ENVIRONMENT = "mcp-registry-publish"
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 DIGEST = r"sha256:[0-9a-f]{64}"
 INDEX_TYPES = {
@@ -127,17 +128,37 @@ def gh_json(*args: str) -> Any:
     return json.loads(subprocess.check_output(["gh", *args], timeout=90))
 
 
-def release_source(tag: str) -> tuple[str, str]:
+def release_source(tag: str) -> tuple[str, str, str]:
     require(tag.startswith("v") and re.fullmatch(VERSION, tag[1:]), "Expected a stable vX.Y.Z tag")
-    release = gh_json(
-        "release", "view", tag, "--repo", REPO, "--json", "isDraft,isPrerelease,tagName"
-    )
+    release = gh_json("api", f"repos/{REPO}/releases/tags/{tag}")
     require(
-        release == {"isDraft": False, "isPrerelease": False, "tagName": tag},
+        release.get("tag_name") == tag
+        and release.get("draft") is False
+        and release.get("prerelease") is False
+        and release.get("published_at"),
         "Expected a published stable GitHub release",
     )
+    require(release.get("immutable") is True, "The published GitHub release must be immutable")
     sha: str = gh_json("api", f"repos/{REPO}/commits/refs%2Ftags%2F{tag}")["sha"]
     require(re.fullmatch(r"[0-9a-f]{40}", sha), "Expected a release commit SHA")
+    main = gh_json("api", f"repos/{REPO}/branches/main")
+    require(
+        main.get("name") == "main" and main.get("protected") is True, "Expected protected main"
+    )
+    main_sha: str = main["commit"]["sha"]
+    require(re.fullmatch(r"[0-9a-f]{40}", main_sha), "Expected a protected main commit SHA")
+    comparison = gh_json("api", f"repos/{REPO}/compare/{sha}...{main_sha}")
+    require(
+        comparison.get("status") in {"ahead", "identical"}
+        and comparison["merge_base_commit"]["sha"] == sha,
+        "Release commit is not in protected main history",
+    )
+    subprocess.run(
+        ["gh", "release", "verify", tag, "--repo", REPO],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        timeout=90,
+    )
     source = subprocess.check_output(
         [
             "gh",
@@ -160,7 +181,81 @@ def release_source(tag: str) -> tuple[str, str]:
     require(
         isinstance(version, str) and tag == f"v{version}", "Release tag and package version differ"
     )
-    return tag[1:], sha
+    return tag[1:], sha, main_sha
+
+
+def reviewer_configuration() -> tuple[int, set[int]]:
+    environment = gh_json("api", f"repos/{REPO}/environments/{ENVIRONMENT}")
+    environment_id: int = environment["id"]
+    require(
+        environment.get("name") == ENVIRONMENT and environment_id > 0,
+        "Expected the configured production environment",
+    )
+    reviewers = {
+        entry["reviewer"]["id"]
+        for rule in environment["protection_rules"]
+        if rule["type"] == "required_reviewers"
+        for entry in rule["reviewers"]
+        if entry["type"] == "User"
+    }
+    require(reviewers, "Configure at least one named user as a required environment reviewer")
+    return environment_id, reviewers
+
+
+def verify_approval(run_id: str, attempt: str, environment_id: int, checksum: str) -> None:
+    # The approvals API is scoped to a run ID and exposes no attempt field.
+    require(attempt == "1", "Start a new workflow dispatch for fresh approval")
+    require(re.fullmatch(r"[1-9][0-9]*", run_id), "Expected a workflow run ID")
+    require(re.fullmatch(r"[0-9a-f]{64}", checksum), "Expected the approved manifest SHA-256")
+    current_id, reviewers = reviewer_configuration()
+    require(current_id == environment_id, "The production environment changed after validation")
+    reviews = gh_json("api", f"repos/{REPO}/actions/runs/{run_id}/approvals")
+    expected = f"Approve MCP Registry {run_id} sha256:{checksum}"
+    matching = [
+        review
+        for review in reviews
+        if any(
+            env["id"] == environment_id and env["name"] == ENVIRONMENT
+            for env in review["environments"]
+        )
+    ]
+    require(
+        len(matching) == 1
+        and matching[0]["state"] == "approved"
+        and matching[0]["user"]["id"] in reviewers
+        and matching[0]["comment"] == expected,
+        "Missing approval for this run, environment and manifest from a required reviewer",
+    )
+
+
+def validate_payload(publisher: Path, manifest: Path, log_path: Path) -> int:
+    """Retry the pinned publisher's transient HTTP failures and preserve its exit status."""
+    with log_path.open("wb") as log:
+        for delay in (1, 2, None):
+            result = subprocess.run(
+                ["timeout", "--kill-after=5", "45", str(publisher), "validate", str(manifest)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            log.write(result.stdout)
+            sys.stdout.buffer.write(result.stdout)
+            sys.stdout.buffer.flush()
+            transient = result.returncode == 124 or re.search(
+                rb"(?m)^(?:Error: )?validation failed: "
+                rb"server returned status (?:408|429|500|502|503|504):",
+                result.stdout,
+            )
+            if not result.returncode or not transient or delay is None:
+                return result.returncode
+            message = (
+                f"Transient validation failure (exit {result.returncode}); retrying\n".encode()
+            )
+            log.write(message)
+            sys.stdout.buffer.write(message)
+            sys.stdout.buffer.flush()
+            time.sleep(delay)
+    raise AssertionError("Validation retry loop exhausted")
 
 
 def get(url: str, headers: dict[str, str] | None = None) -> tuple[bytes, Message]:
@@ -312,7 +407,25 @@ def main() -> None:
     check = commands.add_parser("check")
     check.add_argument("manifest", type=Path)
     check.add_argument("--wait", action="store_true", help="Recheck after an attempted submission")
+    commands.add_parser("review-environment")
+    approve = commands.add_parser("verify-approval")
+    approve.add_argument("run_id")
+    approve.add_argument("attempt")
+    approve.add_argument("environment_id", type=int)
+    approve.add_argument("checksum")
+    validate = commands.add_parser("validate")
+    validate.add_argument("publisher", type=Path)
+    validate.add_argument("manifest", type=Path)
+    validate.add_argument("log", type=Path)
     args = parser.parse_args()
+    if args.command == "review-environment":
+        print(reviewer_configuration()[0])
+        return
+    if args.command == "verify-approval":
+        verify_approval(args.run_id, args.attempt, args.environment_id, args.checksum)
+        return
+    if args.command == "validate":
+        sys.exit(validate_payload(args.publisher, args.manifest, args.log))
     if args.command == "check":
         manifest = json.loads(args.manifest.read_bytes())
         if args.wait:
@@ -327,7 +440,9 @@ def main() -> None:
         print(registry_state(manifest))
         return
 
-    version, sha = release_source(args.tag) if args.command == "prepare" else (args.version, None)
+    version, sha, main_sha = (
+        release_source(args.tag) if args.command == "prepare" else (args.version, None, None)
+    )
     manifest = render(version, args.digest, args.schema)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(manifest, indent=2) + "\n").encode()
@@ -338,6 +453,7 @@ def main() -> None:
         metadata = {
             "tag": args.tag,
             "commit": sha,
+            "protectedMainCommit": main_sha,
             "registryName": NAME,
             "image": manifest["packages"][0]["identifier"],
             "platformDigests": children,
@@ -357,5 +473,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

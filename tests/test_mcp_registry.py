@@ -2,10 +2,12 @@
 
 import importlib.util
 import json
+import subprocess
 import sys
 from copy import deepcopy
 from email.message import Message
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 
 import pytest
@@ -18,6 +20,176 @@ spec.loader.exec_module(registry)
 
 DIGEST = "sha256:" + "a1" * 32
 REVISION = "b2" * 20
+
+
+@pytest.mark.parametrize(
+    "scenario", ["valid", "mutable", "unprotected", "diverged", "tag-ahead", "unsigned"]
+)
+def test_release_source_requires_immutable_main_ancestor(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    tag = "v1.7.0"
+    main_sha = "c3" * 20
+    prefix = f"repos/{registry.REPO}"
+    responses = {
+        f"{prefix}/releases/tags/{tag}": {
+            "tag_name": tag,
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-12-02T00:00:00Z",
+            "immutable": scenario != "mutable",
+        },
+        f"{prefix}/commits/refs%2Ftags%2F{tag}": {"sha": REVISION},
+        f"{prefix}/branches/main": {
+            "name": "main",
+            "protected": scenario != "unprotected",
+            "commit": {"sha": main_sha},
+        },
+        f"{prefix}/compare/{REVISION}...{main_sha}": {
+            "status": {"diverged": "diverged", "tag-ahead": "behind"}.get(scenario, "ahead"),
+            "merge_base_commit": {
+                "sha": REVISION if scenario == "valid" or scenario == "unsigned" else main_sha
+            },
+        },
+    }
+    monkeypatch.setattr(registry, "gh_json", lambda _command, route: responses[route])
+
+    def verify(argv: list[str], **kwargs: Any) -> None:
+        assert scenario in {"valid", "unsigned"}
+        assert argv == ["gh", "release", "verify", tag, "--repo", registry.REPO]
+        assert kwargs["check"]
+        if scenario == "unsigned":
+            raise subprocess.CalledProcessError(1, argv)
+
+    def read_source(argv: list[str], **_kwargs: Any) -> bytes:
+        assert scenario == "valid"
+        assert f"{prefix}/contents/src/mulder/__init__.py?ref={REVISION}" in argv
+        return b'__version__ = "1.7.0"'
+
+    monkeypatch.setattr(registry.subprocess, "run", verify)
+    monkeypatch.setattr(registry.subprocess, "check_output", read_source)
+    if scenario == "valid":
+        assert registry.release_source(tag) == ("1.7.0", REVISION, main_sha)
+    elif scenario == "unsigned":
+        with pytest.raises(subprocess.CalledProcessError):
+            registry.release_source(tag)
+    else:
+        with pytest.raises(ValueError, match="immutable|protected main"):
+            registry.release_source(tag)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "valid",
+        "rerun",
+        "environment-recreated",
+        "wrong-environment",
+        "bypass",
+        "rejected",
+        "wrong-user",
+        "wrong-checksum",
+        "ambiguous",
+        "unavailable",
+        "team-only",
+    ],
+)
+def test_publish_approval_is_bound_to_run_environment_reviewer_and_payload(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    checksum = "d4" * 32
+    run_id = "123"
+    reviewed_checksum = "e5" * 32 if scenario == "wrong-checksum" else checksum
+    review = {
+        "state": "rejected" if scenario == "rejected" else "approved",
+        "comment": f"Approve MCP Registry {run_id} sha256:{reviewed_checksum}",
+        "environments": [
+            {
+                "id": 55 if scenario == "wrong-environment" else 42,
+                "name": registry.ENVIRONMENT,
+            }
+        ],
+        "user": {"id": 99 if scenario == "wrong-user" else 33},
+    }
+
+    def gh_json(command: str, route: str) -> object:
+        assert command == "api" and scenario != "rerun"
+        if route == f"repos/{registry.REPO}/environments/{registry.ENVIRONMENT}":
+            return {
+                "id": 55 if scenario == "environment-recreated" else 42,
+                "name": registry.ENVIRONMENT,
+                "protection_rules": [
+                    {
+                        "type": "required_reviewers",
+                        "reviewers": [
+                            {
+                                "type": "Team" if scenario == "team-only" else "User",
+                                "reviewer": {"id": 33},
+                            }
+                        ],
+                    }
+                ],
+            }
+        assert route == f"repos/{registry.REPO}/actions/runs/{run_id}/approvals"
+        if scenario == "unavailable":
+            raise subprocess.CalledProcessError(1, ["gh", command, route])
+        return {"bypass": [], "ambiguous": [review, review]}.get(scenario, [review])
+
+    monkeypatch.setattr(registry, "gh_json", gh_json)
+    attempt = "2" if scenario == "rerun" else "1"
+    if scenario == "valid":
+        registry.verify_approval(run_id, attempt, 42, checksum)
+    elif scenario == "unavailable":
+        with pytest.raises(subprocess.CalledProcessError):
+            registry.verify_approval(run_id, attempt, 42, checksum)
+    else:
+        with pytest.raises(ValueError, match="approval|environment|reviewer"):
+            registry.verify_approval(run_id, attempt, 42, checksum)
+
+
+@pytest.mark.parametrize("scenario", ["recovered", "exhausted", "invalid", "timeout"])
+def test_validation_preserves_diagnostics_and_bounds_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    scenario: str,
+) -> None:
+    delays: list[int] = []
+    status_503 = (
+        7,
+        b"stdout\nError: validation failed: server returned status 503: unavailable\n",
+    )
+    outcomes = {
+        "recovered": [status_503, (0, b"accepted\n")],
+        "exhausted": [status_503, status_503, status_503],
+        "invalid": [(6, b"Error: validation failed: server returned status 400: malformed\n")],
+        "timeout": [(124, b"timed out\n"), (0, b"accepted\n")],
+    }[scenario]
+    responses = iter(outcomes)
+    publisher = tmp_path / "publisher"
+    manifest = tmp_path / "manifest.json"
+    log = tmp_path / "validate.log"
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert argv == [
+            "timeout",
+            "--kill-after=5",
+            "45",
+            str(publisher),
+            "validate",
+            str(manifest),
+        ]
+        assert kwargs["stdout"] == subprocess.PIPE and kwargs["stderr"] == subprocess.STDOUT
+        code, output = next(responses)
+        return subprocess.CompletedProcess(argv, code, stdout=output)
+
+    monkeypatch.setattr(registry.subprocess, "run", run)
+    monkeypatch.setattr(registry.time, "sleep", delays.append)
+    assert registry.validate_payload(publisher, manifest, log) == outcomes[-1][0]
+    assert delays == [1, 2][: len(outcomes) - 1]
+    assert log.read_bytes() == capsysbinary.readouterr().out
+    for _, output in outcomes:
+        assert output in log.read_bytes()
 
 
 @pytest.fixture

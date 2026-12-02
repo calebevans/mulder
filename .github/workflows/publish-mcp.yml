@@ -28,6 +28,8 @@ jobs:
     if: github.repository == 'calebevans/mulder' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      environment_id: ${{ steps.review.outputs.environment_id }}
     permissions:
       actions: read
       attestations: read
@@ -36,11 +38,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
       - name: Verify the signed publisher
         run: bash scripts/install-mcp-publisher.sh "$RUNNER_TEMP/publisher"
       - name: Verify the release and render the payload
+        id: render
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -55,28 +58,35 @@ jobs:
           sha256sum server.json > server.sha256
       - name: Validate the payload without publishing
         run: |
-          "$RUNNER_TEMP/publisher/mcp-publisher" validate "$RUNNER_TEMP/review/server.json" \
-            | tee "$RUNNER_TEMP/review/validation.log"
+          python3 scripts/render-mcp-registry.py validate "$RUNNER_TEMP/publisher/mcp-publisher" \
+            "$RUNNER_TEMP/review/server.json" "$RUNNER_TEMP/review/validation.log"
           jq -r 'to_entries[] | "- **\(.key)** `\(.value | tostring)`"' \
             "$RUNNER_TEMP/review/release.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.render.outcome == 'success' && !cancelled()
         with:
-          name: mcp-registry-review
+          name: mcp-registry-review-${{ github.run_attempt }}
           path: ${{ runner.temp }}/review/
           retention-days: 30
           if-no-files-found: error
       - name: Check the requested checksum and reviewer configuration
+        id: review
         if: inputs.manifest_sha256 != ''
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVED_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "Start a new workflow dispatch for fresh approval." >&2
+            exit 1
+          fi
           [[ "$APPROVED_SHA256" =~ ^[a-f0-9]{64}$ ]]
           actual=$(sha256sum "$RUNNER_TEMP/review/server.json" | cut -d ' ' -f1)
           test "$actual" = "$APPROVED_SHA256"
-          gh api repos/calebevans/mulder/environments/mcp-registry-publish | jq -e '
-            any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length > 0))
-          ' > /dev/null
+          environment_id=$(python3 scripts/render-mcp-registry.py review-environment)
+          echo "environment_id=$environment_id" >> "$GITHUB_OUTPUT"
+          echo "Required approval comment: `Approve MCP Registry $GITHUB_RUN_ID sha256:$actual`" \
+            >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     if: inputs.manifest_sha256 != ''
@@ -88,16 +98,33 @@ jobs:
       group: mcp-registry-io.github.calebevans-mulder
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
+      - name: Require a fresh workflow dispatch
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "Start a new workflow dispatch for fresh approval." >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: mcp-registry-review
+          name: mcp-registry-review-${{ github.run_attempt }}
           path: ${{ runner.temp }}/review
+      - name: Verify approval of the downloaded payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_SHA256: ${{ inputs.manifest_sha256 }}
+          ENVIRONMENT_ID: ${{ needs.validate.outputs.environment_id }}
+        run: |
+          actual=$(sha256sum "$RUNNER_TEMP/review/server.json" | cut -d ' ' -f1)
+          test "$actual" = "$APPROVED_SHA256"
+          python3 scripts/render-mcp-registry.py verify-approval \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ENVIRONMENT_ID" "$actual"
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
       - name: Verify the signed publisher
         run: bash scripts/install-mcp-publisher.sh "$RUNNER_TEMP/publisher"
