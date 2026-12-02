@@ -1,0 +1,4 @@
+# Direct versions from the v1.6.2 native image's isolated proxy environment.
+litellm[proxy]==1.110.1
+pyyaml==6.0.3
+botocore[crt]==1.44.6

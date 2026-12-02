@@ -1,0 +1,15 @@
+mcp>=2.0
+sqlalchemy>=2.0
+volatility3>=2.0
+detect-secrets>=1.5
+pydantic>=2.12
+click>=8.3
+jinja2>=3.1.6
+markdown>=3.6
+python-evtx>=0.8.1
+rich>=15.0
+pyyaml>=6.0
+psutil>=5.9
+httpx>=0.27
+oletools>=0.60
+python-registry>=1.0
