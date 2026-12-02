@@ -47,11 +47,11 @@ docker run --rm -i --network none --cap-add SYS_ADMIN --device /dev/fuse \
 The full image takes `IMAGE python3 -` in place of
 `--entrypoint python3 IMAGE -`.
 
-## Dispatching an approved MCP image release
+## Rebuilding the MCP image
 
-After the release workflow changes are in an approved stable release tag,
-dispatch the MCP image build from that same tag. For example, replace
-`vX.Y.Z` with the published version in both arguments.
+Stable GitHub releases publish both container images. To rebuild the lean
+image independently, dispatch from the published tag. Replace `vX.Y.Z`
+with the published version in both arguments.
 
 ```sh
 gh workflow run release.yml --repo calebevans/mulder \

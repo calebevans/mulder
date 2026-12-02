@@ -5,7 +5,9 @@ The `Release` workflow builds AMD64 on `ubuntu-24.04` and ARM64 on
 both architectures, and the required `Container build` check passes only
 when both succeed.
 
-Platform images are pushed by digest. Once both builds succeed, the workflow
+Stable releases build the full `ghcr.io/calebevans/mulder` image and the lean
+stdio `ghcr.io/calebevans/mulder-mcp` image. Platform images are pushed by
+digest. Once both builds for an image succeed, the workflow
 combines them into one image index and publishes the version, minor, major,
 and `latest` tags. Platform caches have separate scopes so an AMD64 build
 does not replace ARM64's cache.
@@ -15,30 +17,37 @@ does not replace ARM64's cache.
 1. Merge the version-preparation PR and wait for CI to pass.
 2. Create and push the matching tag, such as `v1.6.3`. This starts the separate
    PyPI workflow, including its configured environment approval.
-3. Publish the GitHub release for that tag. This starts the container workflow.
+3. Publish the GitHub release for that tag. This starts the workflow for both
+   containers.
 
 The container workflow checks that the tag identifies a published stable
 release, matches the package version, and is the latest release before updating
-the shared image tags. It resolves the tag once and builds both platforms from
-that same commit.
+the shared image tags. It checks that the workflow run's tag ref and SHA match
+the checked-out release and builds both platforms from that commit.
 
 ## Recover a failed container release
 
 For a transient package-mirror or network failure, rerun the failed container
 workflow. Keep package checksum verification enabled.
 
-If recovery needs a workflow fix, first merge that fix into `main`, then use
-the updated workflow to rebuild the existing release:
+To rebuild an image independently, dispatch from the published release tag.
+Use the same tag in both arguments so the provenance identifies that release.
+The default dispatch rebuilds the full image.
 
 ```bash
-gh workflow run release.yml --repo calebevans/mulder --ref main -f tag=v1.6.3
+gh workflow run release.yml --repo calebevans/mulder --ref v1.6.3 -f tag=v1.6.3
+gh workflow run release.yml --repo calebevans/mulder --ref v1.6.3 -f tag=v1.6.3 -f publish_mcp=true
 ```
 
-The dispatch uses the workflow from `main` and the application/Dockerfile from
-the verified release tag. It does not move the tag or rerun PyPI publishing.
-Rerunning an old workflow run would continue to use its old workflow definition.
-Changes to the application's Dockerfile or source require a new release; this
-recovery path applies workflow fixes to the existing release source.
+The second command rebuilds the lean image. Both commands use the workflow
+and source from the verified tag. PyPI publishing runs separately from image
+recovery.
+
+If full-image recovery needs a workflow fix, merge the fix into `main` and
+dispatch the full rebuild with `--ref main -f tag=v1.6.3`. It uses the workflow
+from `main` and the source from the release tag. The lean image requires a
+tag-scoped run to preserve the provenance used by the Registry verifier.
+Application or Dockerfile fixes require a new release.
 
 Release notes remain on the GitHub release.
 
@@ -56,16 +65,7 @@ digest are placeholders. The publication workflow uses the rendered artifact.
    before publishing the stable release. Its tag must point to a commit on
    protected `main`, and its version must match `src/mulder/__init__.py`.
    [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
-2. After the lean producer workflow is present in the published release tag,
-   dispatch it from that tag with lean publishing enabled:
-
-   ```bash
-   gh workflow run release.yml --repo calebevans/mulder --ref vX.Y.Z \
-     -f tag=vX.Y.Z -f publish_mcp=true
-   ```
-
-   Use the same actual tag for `--ref` and `tag`. Obtain the lean **index**
-   digest from the completed run. Confirm the
+2. Obtain the lean **index** digest from the completed Release run. Confirm the
    exact version tag resolves to it with
    `docker buildx imagetools inspect ghcr.io/calebevans/mulder-mcp:X.Y.Z`.
 3. Run **Publish to MCP Registry** on protected `main` with the release tag

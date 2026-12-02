@@ -291,9 +291,9 @@ printf 'Evidence directory: %s\nCase directory: %s\n' "$demo_dir/evidence" "$dem
 
 If a repeat scan returns `case_exists`, open the existing case or use a fresh case ID. Keep evidence at the same server-side path for later reads. The case stores the server's paths. If the scan pauses under heavy CPU or memory load, check `mulder.log` for resource throttle messages.
 
-#### Pending MCP-only image
+#### MCP-only image
 
-The planned `ghcr.io/calebevans/mulder-mcp` image defaults to stdio. Once a release tag is published, its Docker launcher will use the same `--rm -i` and [bind mounts](#volume-mounts) as the Registry launch and the full-image examples above, with read-only evidence and nested evidence mounts excluded. The default launch ends at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`. Use the published full-image launcher for the walkthrough today.
+The lean `ghcr.io/calebevans/mulder-mcp:1.6.3` image defaults to stdio. Its Docker launcher uses the same `--rm -i` and [bind mounts](#volume-mounts) as the Registry launch and the full-image examples above, with read-only evidence and nested evidence mounts excluded. The default launch ends at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`.
 
 #### Client permissions
 
