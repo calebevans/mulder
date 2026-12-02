@@ -858,3 +858,34 @@ def test_audit_rewrite_and_interrupted_attempt_are_visible(
     for text in _offline(tmp_path):
         assert "no recorded completion (possibly interrupted)" in text
         assert "Prior finalization is stale" in text
+
+
+def test_unfinished_extraction_is_a_recorded_refusal(tmp_path: Path, report_case: Any) -> None:
+    _, db = report_case
+    store = MagicMock()
+    store.batch_ids.return_value = ["unfinished"]
+    store.get_batch_status.return_value = {"running": 1, "pending": 1}
+    with patch("mulder.server.tools.findings.get_job_store", return_value=store):
+        result = _tool_dispatch_sync["finalize_report"]()
+    assert result["status"] == "blocked"
+    assert db.latest_report_attempt("report-run")["status"] == "refused"
+    for text in _offline(tmp_path):
+        assert "Finalization refused" in text and "unfinished still has 1 running" in text
+
+
+def test_markdown_only_finalization_survives_a_failed_audit_append(
+    tmp_path: Path, report_case: Any
+) -> None:
+    ctx, _ = report_case
+    with (
+        patch("mulder.report.case_report.ReportRenderer._render_html", side_effect=OSError),
+        patch.object(ctx.audit, "log_tool_call", side_effect=OSError),
+    ):
+        result = _tool_dispatch_sync["finalize_report"]()
+    assert result["status"] == "success"
+    assert Path(result["report_path"]).is_file()
+    assert result["html_report_path"] is None
+    assert "audit append failed" in result["audit_warning"]
+    assert run_report_written("test-case", tmp_path, "report-run")
+    for text in _offline(tmp_path):
+        assert "The original export contains Markdown only" in text

@@ -72,21 +72,19 @@ class AuditLog:
         parse_errors = 0
         digest = hashlib.sha256()
         with stream as fh:
-            for line in fh:
-                if capture_snapshot:
-                    # An incomplete append is outside the captured prefix.
-                    if not line.endswith(b"\n"):
-                        break
-                    digest.update(line)
-                    self.snapshot_size += len(line)
-                line = line.strip()
-                if not line:
-                    continue
+            for raw_line in fh:
+                line = raw_line.strip()
+                entry = None
                 try:
-                    entry = json.loads(line)
+                    if line:
+                        entry = json.loads(line)
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     parse_errors += 1
-                    continue
+                    if capture_snapshot and not raw_line.endswith(b"\n"):
+                        break  # Incomplete append at the end of the snapshot.
+                if capture_snapshot:
+                    digest.update(raw_line)
+                    self.snapshot_size += len(raw_line)
                 if isinstance(entry, dict):
                     self._index_entry(cast(dict[str, object], entry))
                     if capture_snapshot:

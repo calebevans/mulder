@@ -95,8 +95,9 @@ def render_case_report(
         html_text = None
         html_error = str(exc) or type(exc).__name__
 
-    root = db.db_path.parent
-    directory = root / f"{db.db_path.stem}.{kind}.{export_id}"
+    root = db.db_path.with_suffix(".reports")
+    root.mkdir(mode=0o700, exist_ok=True)
+    directory = root / f"{kind}-{export_id}"
     # Stage both formats before exposing either. Each export has its own
     # directory so a retry or interrupted write cannot replace prior reports.
     stage = root / f".{directory.name}.tmp"

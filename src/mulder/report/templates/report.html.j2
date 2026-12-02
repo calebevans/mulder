@@ -612,13 +612,13 @@ table.data-table code { font-family: var(--mono); font-size: 0.78em; color: var(
 {%- if incomplete %}
 <div class="incomplete-banner" role="alert">
   <strong>INCOMPLETE INVESTIGATION: THIS IS A PARTIAL REPORT.</strong>
-  <code>mulder investigate</code> ended without finalizing a report, so this one was rendered from the case database as it stood.
+  This run did not leave a verified final report for this case revision. This export shows the saved case database.
   <ul>
     {%- for line in incomplete %}
     <li>{{ line }}</li>
     {%- endfor %}
   </ul>
-  The findings below were saved before the run stopped. This report has not passed the finalize gates (minimum findings, timestamp coverage, coverage audits, submitted narrative), and the phases listed as not completed did not review these findings. Evidence the run did not reach was not examined: a finding that is absent here is not a clean result.
+  This partial export has not passed the finalize gates. Review the unfinished phases and systems before relying on its conclusions. Where evidence was not examined, an absent finding is not a clean result.
 </div>
 {%- endif %}
 

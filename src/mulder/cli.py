@@ -119,9 +119,9 @@ cli = create_cli()
 def report(case_id: str, db_dir: str) -> None:
     """Generate HTML + Markdown reports from an existing case database.
 
-    Reads the case DB and audit log from DB_DIR, renders both report
-    formats, and writes them alongside the database.  Does not require
-    the MCP server to be running.
+    Reads the case DB and audit log from DB_DIR and writes an offline export
+    under the case's reports directory. The HTML embeds raw evidence excerpts.
+    Review it before sharing. Requires no running MCP server.
     """
     from mulder.report.case_report import write_case_report
     from mulder.server.app import validate_case_id

@@ -110,6 +110,8 @@ def report_provenance(
             notice.append(f"Prior finalization is stale for this snapshot (attempt {attempt}).")
         elif artifacts_match(success, db.db_path.parent):
             notice.append(f"This case revision was successfully finalized (attempt {attempt}).")
+            if not any(path.endswith(".html") for path in json.loads(success["artifacts"])):
+                notice.append("The original export contains Markdown only.")
         else:
             notice.append(
                 f"Finalization was recorded for this revision (attempt {attempt}), "

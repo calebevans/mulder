@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+from mulder.audit import AuditLog
 from mulder.cli import cli
 from mulder.db import CaseDB
 from mulder.models import Finding, WindowRow
@@ -96,7 +97,7 @@ def _orchestrator(db_dir: Path) -> Orchestrator:
 
 def _reports(db_dir: Path, kind: str = "") -> tuple[Path, Path]:
     if kind:
-        db_dir = next(db_dir.glob(f"{CASE}.{kind}.*"))
+        db_dir = next(db_dir.glob(f"{CASE}.reports/{kind}-*"))
     return db_dir / f"{CASE}.report.md", db_dir / f"{CASE}.report.html"
 
 
@@ -123,6 +124,31 @@ class TestSharedWriter:
             assert "Historical finalization outcome unknown" in text
             assert "offline rendering, without finalization" in text
             assert BANNER not in text
+
+    def test_old_audit_success_cannot_attest_to_the_current_export(self, tmp_path: Path) -> None:
+        _make_case(tmp_path)
+        with CaseDB.open(CASE, tmp_path) as db:
+            db.write(lambda conn: conn.exec_driver_sql("DROP TABLE report_attempts"))
+        audit = AuditLog(tmp_path / f"{CASE}.audit.jsonl")
+        audit.log_tool_call("tc_legacy", "finalize_report", {}, "sha256:x")
+        path = tmp_path / f"{CASE}.audit.jsonl"
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+
+        written = write_case_report(CASE, tmp_path)
+        assert written.html is not None
+        for text in (written.markdown.read_text(), written.html.read_text()):
+            assert "Historical audit records prior finalization" in text
+            assert "its snapshot and artifacts are unverified" in text
+        with CaseDB(tmp_path / f"{CASE}.db") as db:
+            assert db.latest_report_attempt() is None
+
+    def test_long_case_id_keeps_valid_report_paths(self, tmp_path: Path) -> None:
+        case_id = "case-" + "x" * 227
+        with CaseDB.create(case_id, "/evidence", tmp_path):
+            pass
+        result = CliRunner().invoke(cli, ["report", case_id, "--db-dir", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        assert list(tmp_path.glob(f"{case_id}.reports/offline-*/*report.html"))
 
     def test_banner_opens_both_formats(self, tmp_path: Path) -> None:
         _make_case(tmp_path)

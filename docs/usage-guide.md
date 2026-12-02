@@ -448,7 +448,7 @@ Each phase passes through a quality gate before proceeding. The investigation ru
 
 **Out of credit.** If the provider reports that the account has no credit left or has reached a hard spending limit (for example Anthropic's "credit balance is too low", OpenAI's `insufficient_quota`, HTTP 402, or a LiteLLM budget), the investigation stops at once. No further phases, retries or continuations are started, because each would fail the same way. Ordinary rate limiting (requests or tokens per minute, HTTP 429 "too many requests") is not treated this way and is handled as before.
 
-**Partial report.** When a run ends without a finalized report and the case database already holds at least one indexed source or finding, Mulder renders Markdown and HTML from the database in a separate `{case_id}.partial.<export-id>/` directory and prints where they are. Both open with an **INCOMPLETE INVESTIGATION** banner naming the phase the run stopped in, the reason, and the phases and systems that were not completed (the first ten unfinished systems by name, the rest as a count). When a gate failed and the last session ended on a provider error, such as an ordinary HTTP 429, the reason quotes that error too.
+**Partial report.** When a run ends without a finalized report and the case database already holds at least one indexed source or finding, Mulder renders Markdown and HTML from the database in a separate `{case_id}.reports/partial-<export-id>/` directory and prints where they are. Both open with an **INCOMPLETE INVESTIGATION** banner naming the phase the run stopped in, the reason, and the phases and systems that were not completed (the first ten unfinished systems by name, the rest as a count). When a gate failed and the last session ended on a provider error, such as an ordinary HTTP 429, the reason quotes that error too.
 
 Read a partial report for what it is. Its findings were saved before the run stopped and it has not passed the finalize gates. Evidence the run never reached was not examined, so a finding that is absent is not a clean result.
 
@@ -1173,9 +1173,9 @@ After an investigation completes, all artifacts are written to the cases directo
 
 ### Reports
 
-Each offline export goes into a new `{case_id}.offline.<export-id>/`
+Each offline export goes into a new `{case_id}.reports/offline-<export-id>/`
 directory. Successful finalizations are saved separately under
-`{case_id}.finalized.<attempt-id>/`. The CLI and report show whether
+`{case_id}.reports/finalized-<attempt-id>/`. The CLI and report show whether
 finalization was refused, skipped, failed, interrupted, or succeeded for the
 current revision. A prior success becomes stale after saved case inputs
 change. Legacy cases may have an unknown outcome or an audit record of a

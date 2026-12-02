@@ -771,8 +771,13 @@ def test_mulder_report_renders_the_same_outcome_from_the_database(case: _Case) -
     result = CliRunner().invoke(cli, ["report", "clean", "--db-dir", str(case.db_dir)])
 
     assert result.exit_code == 0, result.output
-    assert STATEMENT in next(case.db_dir.glob("clean.offline.*/clean.report.md")).read_text()
-    assert STATEMENT in next(case.db_dir.glob("clean.offline.*/clean.report.html")).read_text()
+    assert (
+        STATEMENT in next(case.db_dir.glob("clean.reports/offline-*/clean.report.md")).read_text()
+    )
+    assert (
+        STATEMENT
+        in next(case.db_dir.glob("clean.reports/offline-*/clean.report.html")).read_text()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -835,8 +840,8 @@ def test_mulder_report_and_the_partial_report_name_a_system_never_analysed(case:
 
     assert result.exit_code == 0, result.output
     for kind in ("offline", "partial"):
-        markdown = next(case.db_dir.glob(f"clean.{kind}.*/clean.report.md")).read_text()
-        html = next(case.db_dir.glob(f"clean.{kind}.*/clean.report.html")).read_text()
+        markdown = next(case.db_dir.glob(f"clean.reports/{kind}-*/clean.report.md")).read_text()
+        html = next(case.db_dir.glob(f"clean.reports/{kind}-*/clean.report.html")).read_text()
         assert STATEMENT not in markdown and STATEMENT not in html
         assert "- `WS'02' <img src=x onerror=alert(1)>` (plans rejected: 1)" in markdown
         assert "WS`02` &lt;img src=x onerror=alert(1)&gt;</span> (plans rejected: 1)" in html

@@ -11,7 +11,6 @@ _FIELD = re.compile(
     r"(?i)(?:[-*] )?(?:Finding )?([\w-]+)[ \t]*[:—][ \t]*"
     r"(confirmed|inference)[ \t]*/[ \t]*(critical|high|medium|low|info)\.?"
 )
-_CONFIDENCE = re.compile(r"(?i)(confirmed|inference) +([^\n.!?]+) *[.!]?")
 _PLACEHOLDER = re.compile(r"\{\{\s*finding\.([\w-]+)\.(severity|confidence)\s*\}\}")
 
 
@@ -62,10 +61,11 @@ def narrative_issues(
                     f"Finding {target.finding_id} is {target.confidence}/{target.severity}; "
                     "its explicit narrative declaration disagrees."
                 )
-        if statement := _CONFIDENCE.fullmatch(line):
-            confidence, title = statement.groups()
-            matches = by_title.get(title.strip().casefold(), [])
-            if len(matches) == 1 and confidence.casefold() != matches[0].confidence:
+        confidence, _, title = line.casefold().partition(" ")
+        if confidence == "confirmed":
+            title = title.strip()
+            matches = by_title.get(title, []) or by_title.get(title.removesuffix("."), [])
+            if len(matches) == 1 and matches[0].confidence != confidence:
                 issues.append(
                     f"Finding {matches[0].finding_id} is {matches[0].confidence}; "
                     "its standalone narrative confidence statement disagrees."

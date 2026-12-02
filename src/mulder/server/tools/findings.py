@@ -832,13 +832,17 @@ def finalize_report() -> dict[str, object]:
         result["invalid_findings"] = invalid
 
     elapsed = (time.monotonic() - t0) * 1000
-    ctx.audit.log_tool_call(
-        tool_call_id=tc_id,
-        tool_name="finalize_report",
-        params={"attempt_id": attempt_id, "case_revision": snapshot},
-        output_hash=hash_output(result),
-        duration_ms=elapsed,
-    )
+    try:
+        ctx.audit.log_tool_call(
+            tool_call_id=tc_id,
+            tool_name="finalize_report",
+            params={"attempt_id": attempt_id, "case_revision": snapshot},
+            output_hash=hash_output(result),
+            duration_ms=elapsed,
+        )
+    except OSError:
+        logger.warning("Finalization completed; could not append to audit log", exc_info=True)
+        result["audit_warning"] = "Finalization was recorded in the case DB; audit append failed."
     return result
 
 
