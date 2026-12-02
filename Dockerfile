@@ -11,7 +11,8 @@ FROM ubuntu:22.04 AS libewf-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         curl \
@@ -40,7 +41,8 @@ RUN curl -fsSL https://github.com/libyal/libewf/releases/download/20240506/libew
 # archive carries no generated configure, hence autogen.sh and the autotools;
 # libgcrypt20-dev only supplies the AM_PATH_LIBGCRYPT macro autoreconf needs.
 FROM libewf-builder AS ntfs-3g-builder
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         autoconf \
         automake \
         libtool \
@@ -72,7 +74,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 COPY --from=libewf-builder /opt/libewf /opt/libewf
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         build-essential \
         git \
         ca-certificates \
@@ -108,7 +111,8 @@ FROM ubuntu:22.04 AS eztools-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         wget \
@@ -138,7 +142,8 @@ FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS symbols-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates wget \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends ca-certificates wget \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /opt/vol-symbols \
@@ -152,7 +157,8 @@ FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS yara-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
@@ -171,7 +177,8 @@ FROM ubuntu:22.04 AS hayabusa-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl unzip git build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -204,7 +211,8 @@ FROM ubuntu:22.04 AS radare2-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -218,7 +226,8 @@ FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS attack-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /opt/attack \
@@ -234,7 +243,8 @@ FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS ransomware-data-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 ARG LOLRMM_VERSION=0c2d56639673a232ff9d2548e16c6d045d3a1217
@@ -254,7 +264,8 @@ FROM ubuntu:22.04 AS stegdetect-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         build-essential \
         git \
         ca-certificates \
@@ -280,7 +291,8 @@ FROM ubuntu:22.04 AS capa-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
@@ -301,7 +313,8 @@ FROM ubuntu:22.04 AS floss-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
@@ -321,7 +334,8 @@ FROM ubuntu:22.04 AS gitleaks-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -341,7 +355,8 @@ FROM ubuntu:22.04 AS zizmor-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -361,7 +376,8 @@ FROM ubuntu:22.04 AS evtx-dump-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -381,7 +397,8 @@ FROM ubuntu:22.04 AS chainsaw-fetch
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
 
@@ -418,9 +435,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 ARG TARGETARCH
 ARG SURICATA_VERSION=7.0.7
-RUN mkdir -p /opt/suricata /etc/suricata \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    mkdir -p /opt/suricata /etc/suricata \
     && if [ "$TARGETARCH" = "arm64" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends \
+        sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl pkg-config \
             libpcre2-dev libpcap-dev libyaml-dev libjansson-dev \
             libcap-ng-dev libmagic-dev zlib1g-dev liblz4-dev \
@@ -454,7 +472,8 @@ FROM ubuntu:22.04 AS nfdump-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         curl \
@@ -504,22 +523,24 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.7 /uv /usr/local/bin/uv
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         software-properties-common \
         gnupg \
         ca-certificates \
         curl \
         git \
         gosu \
-    && add-apt-repository -y ppa:deadsnakes/ppa \
-    && apt-get update \
+    && add-apt-repository -y --no-update ppa:deadsnakes/ppa \
+    && sh /tmp/apt-update.sh \
     && apt-get install -y --no-install-recommends python3.12 python3.12-venv \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # Shared forensic runtime for both image variants.
 FROM python-runtime AS forensics-runtime
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         afflib-tools \
         sleuthkit \
         yara \
@@ -622,13 +643,14 @@ RUN if [ -x /opt/floss/floss ]; then ln -sf /opt/floss/floss /usr/local/bin/flos
 # Suricata: PPA on amd64, link source build on arm64
 # python3 now points to 3.12 (deadsnakes), but apt_pkg is compiled for
 # the system 3.10, so invoke add-apt-repository via python3.10 explicitly.
-RUN if [ "$TARGETARCH" = "amd64" ]; then \
-        /usr/bin/python3.10 /usr/bin/add-apt-repository -y ppa:oisf/suricata-stable \
-        && apt-get update \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    if [ "$TARGETARCH" = "amd64" ]; then \
+        /usr/bin/python3.10 /usr/bin/add-apt-repository -y --no-update ppa:oisf/suricata-stable \
+        && sh /tmp/apt-update.sh \
         && apt-get install -y --no-install-recommends suricata \
         && apt-get clean && rm -rf /var/lib/apt/lists/*; \
     elif [ -x /opt/suricata/bin/suricata ]; then \
-        apt-get update \
+        sh /tmp/apt-update.sh \
         && apt-get install -y --no-install-recommends \
             libpcre3 libpcap0.8 libyaml-0-2 libjansson4 \
             libcap-ng0 libmagic1 liblz4-1 \
@@ -646,11 +668,12 @@ RUN mkdir -p /etc/suricata/rules \
 # Zeek: install from OBS repository (provides amd64 and arm64 packages).
 # Install the runtime packages directly; the metapackage adds development/test
 # files that later compiler purges remove, leaving their bytes in earlier layers.
-RUN echo "deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/ /" \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    echo "deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/ /" \
         > /etc/apt/sources.list.d/zeek.list \
     && curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/Release.key" \
         | gpg --dearmor -o /etc/apt/trusted.gpg.d/zeek.gpg \
-    && apt-get update \
+    && sh /tmp/apt-update.sh \
     && apt-get install -y --no-install-recommends zeek-core zeekctl \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -659,7 +682,8 @@ ENV PATH="/opt/zeek/bin:/opt/chainsaw:/opt/hayabusa:${PATH}"
 RUN ldconfig || true
 
 # Install Python forensic packages that require C compilation, then purge build deps
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         gcc g++ make pkg-config python3.12-dev \
         zlib1g-dev libbz2-dev libssl-dev libsqlcipher-dev \
         libffi-dev libsqlite3-dev libfuse3-dev \
@@ -703,7 +727,8 @@ RUN git clone --depth 1 --branch 2.20.0 \
 
 # Install ALEAPP and iLEAPP Python dependencies; strip version pins and
 # filter non-PyPI entries to avoid conflicts between the two projects
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
+    sh /tmp/apt-update.sh && apt-get install -y --no-install-recommends \
         gcc g++ python3.12-dev libffi-dev libsqlite3-dev libfuse3-dev \
     && cat /opt/aleapp/requirements.txt /opt/ileapp/requirements.txt \
         | sed 's/[;].*//; s/==.*//; s/>=.*//; s/<=.*//; s/~=.*//' \

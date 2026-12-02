@@ -26,6 +26,8 @@ import zipfile
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
+NetFlowV5Record = tuple[str, int, str, int, int, int, int, int, float, float]
+
 
 def run(*args: str | Path, cwd: Path | None = None, timeout: int = 180) -> str:
     print("RUN", shlex.join(str(arg) for arg in args), flush=True)
@@ -37,7 +39,7 @@ def run(*args: str | Path, cwd: Path | None = None, timeout: int = 180) -> str:
     return result.stdout
 
 
-def netflow_v5(flows: list[tuple[str, int, str, int, int, int, int, int, float, float]]) -> bytes:
+def netflow_v5(flows: list[NetFlowV5Record]) -> bytes:
     """One NetFlow v5 export packet.
 
     Each flow is (src, sport, dst, dport, proto, flags, packets, bytes, first, last).
@@ -80,9 +82,6 @@ def netflow_smoke(work: Path) -> None:
     """Collect a synthetic NetFlow v5 export with the bundled nfcapd, then read it back
     through the NetFlow tools' own nfdump runner and parsers, so the csv layouts they
     expect are checked against the bundled nfdump rather than the unit tests' fake."""
-    from mulder.extractors.classifier import is_nfcapd
-    from mulder.server.tools.netflow import core, tools
-
     t0 = 1700000000.0
     flows = [
         ("192.0.2.10", 40000, "198.51.100.20", 443, 6, 0x1B, 10, 5000, t0, t0 + 5),
@@ -107,24 +106,39 @@ def netflow_smoke(work: Path) -> None:
     finally:
         collector.terminate()  # nfcapd flushes and closes its file on SIGTERM
         output, _ = collector.communicate(timeout=30)
-    captures = sorted(collect.glob("nfcapd.2*"))
-    assert len(captures) == 1, (captures, output)
-    capture = captures[0]
-    assert is_nfcapd(capture), f"classifier rejects {capture.name}"
+    assert collector.returncode == 0, output
+    check_netflow_captures(collect, flows, output)
+    print("PASS NetFlow collection and nfdump csv layouts", flush=True)
+
+
+def check_netflow_captures(collect: Path, flows: list[NetFlowV5Record], output: str) -> None:
+    from mulder.extractors.classifier import is_nfcapd
+    from mulder.server.tools.netflow import core, tools
 
     def nfdump(read: list[str], mode: list[str], fmt: str | None, filter_expr: str | None) -> str:
         result = tools._run_nfdump(read, mode, fmt, filter_expr, 60)
         assert isinstance(result, tools.NfRun), result
         return result.stdout
 
-    info = core.parse_dash_i(nfdump(["-I", "-r", str(capture)], [], None, None))
-    assert info["Flows"] == 2 and info["First"] == int(t0), info
+    # A wall-clock rotation can leave empty files before or after the file
+    # containing our single UDP datagram. Empty files have their own slot times.
+    capture_stats = {}
+    for capture in sorted(collect.glob("nfcapd.2*")):
+        assert is_nfcapd(capture), f"classifier rejects {capture.name}"
+        capture_stats[capture] = core.parse_dash_i(
+            nfdump(["-I", "-r", str(capture)], [], None, None)
+        )
+    populated = [path for path, info in capture_stats.items() if info["Flows"] != 0]
+    assert len(populated) == 1, (capture_stats, output)
+    (capture,) = populated
+    info = capture_stats[capture]
+    assert info["Flows"] == len(flows) and info["First"] == int(min(f[8] for f in flows)), info
 
     read = ["-r", str(capture)]
     raw = core.parse_flow_csv(nfdump(read, ["-c", "10"], core.RAW_FMT, "any"))
     got = {(r.sa, r.sp, r.da, r.dp, r.proto, r.pkt, r.byt, r.first, r.last) for r in raw.rows}
     want = {(f[0], f[1], f[2], f[3], f[4], f[6], f[7], f[8], f[9]) for f in flows}
-    assert raw.dropped == 0 and got == want, (got, want)
+    assert raw.dropped == 0 and len(raw.rows) == len(flows) and got == want, (got, want)
 
     stats = core.parse_stat_csv(
         nfdump(read, ["-s", "srcip/flows", "-n", "5"], core.STAT_FMT, "any"), [True]
@@ -138,7 +152,6 @@ def netflow_smoke(work: Path) -> None:
 
     empty = nfdump(read, ["-c", "10"], core.RAW_FMT, "src ip 203.0.113.99")
     assert core.parse_flow_csv(empty).saw_no_match, empty
-    print("PASS NetFlow collection and nfdump csv layouts", flush=True)
 
 
 def logtable_smoke(work: Path) -> None:
