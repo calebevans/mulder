@@ -569,10 +569,10 @@ def main() -> None:
         assert Path.cwd() == Path.home()
         for module in ("claude_agent_sdk", "litellm", "mulder.orchestrator", "mulder.cli"):
             assert importlib.util.find_spec(module) is None, module
-        for command in ("claude", "litellm", "entrypoint.sh"):
-            assert shutil.which(command) is None, command
-        for path in ("/app", "/opt/litellm", "/mulder-investigation"):
-            assert not Path(path).exists(), path
+        for executable in ("claude", "litellm", "entrypoint.sh"):
+            assert shutil.which(executable) is None, executable
+        for excluded_path in ("/app", "/opt/litellm", "/mulder-investigation"):
+            assert not Path(excluded_path).exists(), excluded_path
     else:
         full_smoke()
     print("PASS container smoke checks", flush=True)
