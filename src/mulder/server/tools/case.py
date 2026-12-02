@@ -25,6 +25,7 @@ from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mulder.dirroot import detect_collection
 from mulder.extractors.classifier import ClassifiedEvidence
@@ -46,6 +47,9 @@ from mulder.server.app import (
 )
 from mulder.server.helpers import error_response, hash_output, make_tool_call_id
 from mulder.server.tool_access import ALL_ROLES, Role, tool_access
+
+if TYPE_CHECKING:
+    from mulder.db import CaseDB
 
 try:
     import fcntl
@@ -237,6 +241,7 @@ def _digest_evidence_file(path: Path, *, segment: bool) -> dict[str, object]:
 
 
 def _hash_and_register_evidence(
+    db: CaseDB,
     manifest: list[dict[str, object]],
 ) -> tuple[list[str], list[EWFHashCoverage]]:
     """Hash each physical path once and store coverage with the digests."""
@@ -285,7 +290,7 @@ def _hash_and_register_evidence(
                 discovery_failures=discovery_failures,
             )
         )
-    get_ctx().db.record_catalog_hashes(list(files.values()), coverage)
+    db.record_catalog_hashes(list(files.values()), coverage)
     return failed_files, coverage
 
 
@@ -362,23 +367,21 @@ def _scan_evidence_inner(ev_path: Path, case_id: str, replace: bool) -> dict[str
 
     result = create_case(case_id, str(ev_path), replace=replace)
 
-    if isinstance(result, dict) and result.get("status") == "case_exists":
-        result["evidence_tree"] = "\n".join(tree_lines)
-        result["type_summary"] = type_counts
-        result["total_items"] = len(manifest)
-        if has_ctx():
-            saved_coverage = get_ctx().db.get_case_metadata().ewf_hash_coverage
-            result["ewf_hash_coverage"] = (
-                [group.model_dump() for group in saved_coverage]
-                if saved_coverage is not None
-                else None
-            )
+    if isinstance(result, dict):
+        if result.get("status") == "case_exists":
+            result["evidence_tree"] = "\n".join(tree_lines)
+            result["type_summary"] = type_counts
+            result["total_items"] = len(manifest)
+            if has_ctx():
+                saved_coverage = get_ctx().db.get_case_metadata().ewf_hash_coverage
+                result["ewf_hash_coverage"] = (
+                    [group.model_dump() for group in saved_coverage]
+                    if saved_coverage is not None
+                    else None
+                )
         return result
 
-    if isinstance(result, dict) and result.get("status") == "error":
-        return result
-
-    failed_files, coverage = _hash_and_register_evidence(manifest)
+    failed_files, coverage = _hash_and_register_evidence(result.db, manifest)
 
     archive_count = type_counts.get("compressed_archive", 0)
     message = (
