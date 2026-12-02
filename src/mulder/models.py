@@ -31,6 +31,18 @@ class SourceRow(BaseModel):
     windows_hash: str | None = None
 
 
+class EWFHashCoverage(BaseModel):
+    """Observed filesystem coverage from a catalog scan of one E01 image."""
+
+    anchor: str
+    observed: int
+    hashed: int
+    missing_ranges: list[tuple[int, int]]
+    duplicate_ordinals: list[int]
+    failed_files: list[str]
+    discovery_failures: list[str]
+
+
 class CaseMetadataRow(BaseModel):
     """Top-level metadata record for a forensic case."""
 
@@ -39,6 +51,7 @@ class CaseMetadataRow(BaseModel):
     evidence_root: str
     extractor_versions: dict[str, str]
     narrative: str | None = None
+    ewf_hash_coverage: list[EWFHashCoverage] | None = None
 
 
 class Finding(BaseModel):

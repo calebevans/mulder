@@ -40,11 +40,12 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateTable
 
 from mulder.cut_short import dropped_count
-from mulder.models import CaseMetadataRow, Finding, Question, SourceRow, WindowRow
+from mulder.models import CaseMetadataRow, EWFHashCoverage, Finding, Question, SourceRow, WindowRow
 
 _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
+_EWF_HASH_COVERAGE_KEY = "catalog_ewf_hash_coverage"
 
 metadata = MetaData()
 
@@ -1115,6 +1116,14 @@ class CaseDB:
         if row is None:
             raise RuntimeError("No case metadata found in database")
 
+        try:
+            coverage = self.get_kv(_EWF_HASH_COVERAGE_KEY)
+        except OperationalError as exc:
+            # Offline reports can open older databases without applying migrations.
+            if "no such table: kv_store" not in str(exc):
+                raise
+            coverage = None
+
         narrative = getattr(row, "narrative", None)
         return CaseMetadataRow(
             case_id=row.case_id,
@@ -1122,6 +1131,7 @@ class CaseDB:
             evidence_root=row.evidence_root,
             extractor_versions=json.loads(row.extractor_versions),
             narrative=narrative,
+            ewf_hash_coverage=json.loads(coverage) if coverage is not None else None,
         )
 
     def set_narrative(self, narrative: str) -> None:
@@ -1320,6 +1330,29 @@ class CaseDB:
                 )
 
         self._wq.submit(_do_register)
+
+    def record_catalog_hashes(
+        self, files: list[dict[str, object]], coverage: list[EWFHashCoverage]
+    ) -> None:
+        """Commit catalog digests and the matching coverage inventory together."""
+
+        def _record() -> None:
+            now = datetime.now(UTC).isoformat()
+            with self._engine.begin() as conn:
+                conn.execute(
+                    insert(kv_store_t).values(
+                        key=_EWF_HASH_COVERAGE_KEY,
+                        value=json.dumps([group.model_dump() for group in coverage]),
+                        updated_at=now,
+                    )
+                )
+                if files:
+                    conn.execute(
+                        insert(evidence_registry_t),
+                        [{**file, "registered_at": now} for file in files],
+                    )
+
+        self._wq.submit(_record)
 
     def get_evidence_registry(self) -> list[dict[str, object]]:
         """Return all registered evidence files."""

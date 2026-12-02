@@ -58,9 +58,8 @@ volumes, all tool interactions are typed functions (no shell access), and
 every finding is validated against the append-only audit log before
 acceptance.
 {% if evidence_integrity %}
-SHA-256 hashes were computed at ingestion for {{ evidence_integrity | length }}
-original evidence file{{ '' if evidence_integrity | length == 1 else 's' }} and
-recorded in the case database.
+The case database contains SHA-256 hashes for {{ evidence_integrity | length }}
+file{{ '' if evidence_integrity | length == 1 else 's' }}.
 {% endif %}
 {{ total_tool_calls }} tool calls were executed across {{ sources | length }}
 indexed sources over the course of the investigation, with full provenance
@@ -105,17 +104,41 @@ Earlier records dropped: {{ cut_short_dropped }}. Only the {{ cut_short | length
 - `{{ c.label | replace("`", "'") }}` (recorded {{ c.recorded_at }})
 {% endfor %}
 {% endif %}
-{% if evidence_integrity %}
 ---
 
 ## Evidence Hashes
 
-SHA-256 hashes recorded at ingestion. Verify with `sha256sum <file>`.
+Compare individual SHA-256 digests with `sha256sum <file>`.
 
+{% if ewf_hash_coverage is none %}
+EWF segment coverage is unknown because this case has no recorded catalog inventory.
+{% elif ewf_hash_coverage %}
+EWF counts reflect files observed and hashed during cataloging. Sequence gaps are bounded by the highest observed segment ordinal. Acquisition completeness is unverified.
+
+{% for group in ewf_hash_coverage %}
+- {{ group.anchor | e }} — {{ group.hashed }} of {{ group.observed }} observed segment files hashed.
+{% if group.missing_ranges %}
+  - Missing segment ordinals{% for start, end in group.missing_ranges %} {{ start }}{% if end != start %}–{{ end }}{% endif %}{{ "," if not loop.last }}{% endfor %}.
+{% endif %}
+{% if group.duplicate_ordinals %}
+  - Duplicate segment ordinals {{ group.duplicate_ordinals | join(", ") }}.
+{% endif %}
+{% for path in group.failed_files %}
+  - Hash failed for {{ path | e }}.
+{% endfor %}
+{% for path in group.discovery_failures %}
+  - Segment discovery could not inspect {{ path | e }}.
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+{% if evidence_integrity %}
 | File | SHA-256 | Size |
 |------|---------|------|
-{% for e in evidence_integrity %}| {{ e.file_path | basename }} | `{{ e.sha256 }}` | {{ e.size_bytes | filesizeformat }} |
+{% for e in evidence_integrity %}| {{ e.file_path | e | replace("|", "&#124;") | replace("\n", " ") | replace("\r", " ") }} | `{{ e.sha256 }}` | {{ e.size_bytes | filesizeformat }} |
 {% endfor %}
+{% else %}
+This case has no recorded file hashes.
 {% endif %}
 
 ---
