@@ -14,10 +14,12 @@ Try-it-out instructions for running Mulder, the forensic investigation platform.
       - [ALEAPP and iLEAPP dependencies](#aleapp-and-ileapp-dependencies)
       - [What `mulder setup` will not do](#what-mulder-setup-will-not-do)
   - [Installing with pipx](#installing-with-pipx)
+    - [Using Mulder as an MCP Server](#using-mulder-as-an-mcp-server)
+      - [Open your first case](#open-your-first-case)
   - [Pulling the Container Image](#pulling-the-container-image)
   - [Running a Container](#running-a-container)
     - [Volume Mounts](#volume-mounts)
-    - [Privileged Access](#privileged-access)
+    - [FUSE for Disk Operations](#fuse-for-disk-operations)
     - [Using an Anthropic API Key](#using-an-anthropic-api-key)
     - [Using Google Cloud Vertex AI](#using-google-cloud-vertex-ai)
     - [Using Amazon Bedrock](#using-amazon-bedrock)
@@ -62,12 +64,12 @@ Try-it-out instructions for running Mulder, the forensic investigation platform.
 
 ## Prerequisites
 
-Mulder runs two ways: as a **container** with every forensic tool preinstalled, or as a **native install** from PyPI plus one `mulder setup` run. Pick one; the container is a portability choice, not an escape hatch.
+The full container bundles the forensic toolchain. A native install starts with the PyPI package, then adds the native binaries and assets your tools need.
 
 ### Common
 
 - **Evidence to analyze.** A directory containing disk images, memory dumps, event logs, or other forensic artifacts.
-- **An LLM provider account.** One of the following:
+- **An LLM provider account for `mulder investigate`.** Standalone `mulder serve` starts without one. For investigation, choose one of the following:
   - An Anthropic API key
   - A Google Cloud project with Vertex AI enabled and Claude model access
   - An AWS account with Amazon Bedrock Claude model access
@@ -76,8 +78,8 @@ Mulder runs two ways: as a **container** with every forensic tool preinstalled, 
 
 ### Container Install
 
-- **Docker or Podman** installed and running. All commands below use `docker`, but `podman` works as a drop-in replacement.
-- A host directory to mount for case output, since the container writes to `/home/mulder/.mulder/cases`.
+- **Docker Engine** installed and running with support for `bind-recursive=disabled`. The container launch examples use Docker's bind-mount syntax.
+- A dedicated host directory if you want to persist case output from `/home/mulder/.mulder/cases`.
 
 Nothing else. The image ships every tool and data set a native install obtains through
 `mulder setup`, already provisioned under `/opt` and pinned there by `MULDER_ASSET_ROOT=/opt`.
@@ -189,13 +191,12 @@ mulder --version
 | Extra | Pulls in | When you need it |
 |-------|----------|------------------|
 | `forensics` | `orjson`, `xxhash`, `colorama`, `tqdm`, `evtx` | Zircolite's runtime dependencies. Recommended for everyone. |
-| `pdf` | `weasyprint` | PDF report rendering via `mulder report` |
-| `stix` | `stix2` | STIX 2.1 bundle export via `mulder export-iocs` |
+| `stix` | `stix2` | Library-backed STIX 2.1 export. The base package can generate STIX with its manual fallback. |
 
-Combine them as `pipx install "mulder-dfir[forensics,pdf,stix]"`, or add one later without reinstalling:
+Combine them as `pipx install "mulder-dfir[forensics,stix]"`, or add one later without reinstalling:
 
 ```bash
-pipx inject mulder-dfir weasyprint
+pipx inject mulder-dfir stix2
 ```
 
 `pipx inject` is also how you add any other Python dependency a forensic tool needs inside mulder's environment - see the ALEAPP/iLEAPP note above.
@@ -207,13 +208,50 @@ A native install uses two directories under `~/.mulder`, both overridable:
 | Directory | Default | Override | Contents |
 |-----------|---------|----------|----------|
 | Workspace | `~/.mulder/workspace` | `--cwd`, `MULDER_CWD` | Scratch working directory for agent sessions. Mulder writes a default `.mcp.json` here on first run. |
-| Cases | `~/.mulder/cases` | `--db-dir` | Case databases, audit logs, and reports |
+| Cases | `~/.mulder/cases` | `--db-dir`, `MULDER_DB_DIR` | Case databases, audit logs, and reports |
 
 The container sets `MULDER_CWD=/mulder-investigation`, so its workspace is unchanged from earlier releases.
 
 ### Using Mulder as an MCP Server
 
-To expose mulder's tools to Claude Desktop or any other MCP client, add:
+`mulder serve` starts a standalone tool server over stdio. Your MCP client supplies its own model and decides which tools to call or approve. Mulder starts without provider credentials or asset setup. The base native package handles the first case below. Individual extraction tools may need [native binaries, helpers, or assets](#native-install), including [separate ALEAPP and iLEAPP environments](#aleapp-and-ileapp-dependencies). The native process uses the service account's executable `PATH` and configured asset paths.
+
+#### Published Docker launcher
+
+Install and start Docker Engine with support for `bind-recursive=disabled`. Use the published **full** image, `ghcr.io/calebevans/mulder:1.6.2`, with the explicit command `mulder serve`. For the first case, use the directories created [below](#open-your-first-case). For your own evidence, use existing, non-overlapping absolute host paths reachable by the Docker daemon. See [Volume Mounts](#volume-mounts) for evidence and case directory requirements.
+
+```bash
+docker run --rm -i \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases" \
+  ghcr.io/calebevans/mulder:1.6.2 mulder serve
+```
+
+Use these command and argument fields in your MCP client. For clients that use `mcpServers` JSON, add this server to the configuration file:
+
+```json
+{
+  "mcpServers": {
+    "mulder": {
+      "type": "stdio",
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "--mount", "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled",
+        "--mount", "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases",
+        "ghcr.io/calebevans/mulder:1.6.2",
+        "mulder", "serve"
+      ]
+    }
+  }
+}
+```
+
+Replace the evidence and case paths within their respective mount strings. Keep each full mount string as one JSON argument. The template supports spaces in either path. Use paths without commas or double quotes because Docker parses the mount string as CSV. The `-i` flag keeps stdin open for requests. Leave out `-t` so stdout carries the JSON-RPC stream without terminal processing. Startup diagnostics go to stderr and the server writes `mulder.log` in the case directory. GUI clients may need the absolute path to Docker or to the native executable because their `PATH` can differ from your shell.
+
+#### Native launcher
+
+With Python 3.11 or newer, install the base package using `pipx install mulder-dfir==1.6.2`. Alternatively, run `uvx --from mulder-dfir==1.6.2 mulder serve` with uv installed. Choose a writable case directory with `MULDER_DB_DIR` or `serve --db-dir`. Keep the case and evidence directories separate and non-overlapping. For example, configure the native launcher in your client as follows:
 
 ```json
 {
@@ -221,13 +259,45 @@ To expose mulder's tools to Claude Desktop or any other MCP client, add:
     "mulder": {
       "type": "stdio",
       "command": "mulder",
-      "args": ["serve"]
+      "args": ["serve", "--db-dir", "/absolute/cases"]
     }
   }
 }
 ```
 
-`uvx mulder-dfir serve` works without installing first.
+#### Open your first case
+
+On the Docker host (or the native server host), use Python 3 to create a temporary evidence directory and a separate case directory. This 113-byte PCAP contains one DNS query for `smoke.example` between documentation addresses. It uses the same packet as the [container smoke example](../scripts/container-smoke.py).
+
+```bash
+demo_dir="$(mktemp -d)"
+chmod 755 "$demo_dir"
+mkdir "$demo_dir/evidence" "$demo_dir/cases"
+chmod 755 "$demo_dir/evidence"
+python3 -c 'import sys; from pathlib import Path
+Path(sys.argv[1]).write_bytes(bytes.fromhex("""
+d4c3b2a1020004000000000000000000ffff00000100000000f1536500000000
+490000004900000000112233445566778899aabb08004500003b000100004011
+0000c0000201c0000235d4310035002700000001010000010000000000000573
+6d6f6b65076578616d706c650000010001
+"""))' "$demo_dir/evidence/smoke.pcap"
+chmod 644 "$demo_dir/evidence/smoke.pcap"
+printf 'Evidence directory: %s\nCase directory: %s\n' "$demo_dir/evidence" "$demo_dir/cases"
+```
+
+1. Substitute the printed directories in the Docker client configuration above, then connect your MCP client. For a native launch, use the printed case directory for `--db-dir`. This first case requires no FUSE device or extra Docker capabilities.
+2. After `initialize`, `notifications/initialized`, and `tools/list`, invoke the raw MCP tool `scan_evidence` with `{"evidence_path":"/evidence","case_id":"quickstart-demo"}`. For native startup, substitute the printed absolute evidence path for `/evidence`. Expect `status: success`, the matching case ID and evidence path, `smoke.pcap` in the evidence tree, `total_items: 1`, and `type_summary: {"network_capture":1}`. Scan classifies evidence, registers its SHA-256, and creates and activates the case. Extractors run on demand.
+3. Restart the client-launched server using the same case directory. Call `open_case` with `{"case_id":"quickstart-demo"}`. Expect `status: success`, the same ID, and `source_count: 0` because the scan created no extracted sources. The call ID and diagnostic text can vary. The host case directory holds `quickstart-demo.db`, the case audit log, and `mulder.log`.
+
+If a repeat scan returns `case_exists`, open the existing case or use a fresh case ID. Keep evidence at the same server-side path for later reads. The case stores the server's paths. If the scan pauses under heavy CPU or memory load, check `mulder.log` for resource throttle messages.
+
+#### Pending MCP-only image
+
+The planned `ghcr.io/calebevans/mulder-mcp` image defaults to stdio. Once a release tag is published, its Docker launcher will use the same `--rm -i` and [bind mounts](#volume-mounts) as the Registry launch and the full-image examples above, with read-only evidence and nested evidence mounts excluded. The default launch ends at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`. Use the published full-image launcher for the walkthrough today.
+
+#### Client permissions
+
+Connect trusted clients. Standalone Mulder exposes its registered tools, which can read process-accessible files, write case data and tool-specific outputs, and run configured forensic helpers as the server user. `scan_evidence` resolves server-local paths supplied by the caller. Filesystem permissions and read-only evidence mounts constrain access to the underlying files. Clients connected to the same server process share its active case. Enrichment tools can send indicator data to configured services when invoked, and the client controls any data it sends to its model provider. See the [Security Model](architecture.md#security-model) and [HTTP transport options](#mulder-serve).
 
 ## Pulling the Container Image
 
@@ -241,30 +311,18 @@ docker pull ghcr.io/calebevans/mulder:1.6.2
 
 ### Volume Mounts
 
-Every `docker run` invocation requires two volume mounts:
+| Container path | Host mount |
+|----------------|------------|
+| `/evidence` | Evidence directory, read-only with nested mounts excluded |
+| `/home/mulder/.mulder/cases` | Dedicated writable directory for case databases, logs and reports, persisted across `--rm` runs |
 
-| Mount Path | Purpose |
-|------------|---------|
-| `/evidence` | Your evidence directory (mount read-only with `:ro`) |
-| `/home/mulder/.mulder/cases` | Case databases, audit logs, and reports (persisted to host) |
+Use existing absolute paths on the Docker daemon host. The evidence and case directories must not overlap, including through symlinks. In these mount templates, both paths can contain spaces. Use paths without commas or double quotes. Create a dedicated case directory with `mkdir -p "$HOME/mulder-cases"`. The evidence bind uses `readonly,bind-recursive=disabled`, matching the planned Registry launcher. Docker excludes nested filesystems from this mount. To analyze evidence from one of those filesystems, mount its directory directly as the evidence source or stage the relevant files in the evidence directory. Use a Docker Engine that supports the flag. A plain `-v …:/evidence:ro` can expose nested mounts, which can remain writable on Linux kernels older than 5.12. See [Docker’s recursive mount behavior](https://docs.docker.com/engine/storage/bind-mounts/#recursive-mounts).
 
-Create the cases directory on the host before your first run:
+The full image starts its entrypoint as root, attempts recursive ownership and permission changes on the case mount (including removal of group and other write bits), then runs Mulder as the `mulder` user. Depending on host user mappings, managing those case files from the host can require the mapped owner or an administrator. Startup can use the writable container filesystem alone. Mount evidence to work on host files and mount the case directory to keep case state after the container exits.
 
-```bash
-mkdir -p ~/mulder-cases
-```
+### FUSE for Disk Operations
 
-### Privileged Access
-
-The `--privileged` flag is required for FUSE operations that several forensic tools depend on (`ewfmount` for E01 images, `guestmount` for VM disk images, and the `xmount` + `ntfs-3g`/`fuse2fs` stack that mounts disk images for the MFT, prefetch, Amcache, Shimcache and registry parsers). Mounting is entirely user-space FUSE: it runs as the unprivileged `mulder` user and needs no loop devices.
-
-If `--privileged` is too permissive for your environment, use the narrower capability grant instead:
-
-```bash
---cap-add SYS_ADMIN --device /dev/fuse
-```
-
-The container runs as a non-root `mulder` user. An entrypoint script handles credential copying and permission setup automatically.
+Disk operations that mount filesystems through FUSE, such as `ewfmount`, `guestmount`, or `xmount` with `ntfs-3g` or `fuse2fs`, need access to the FUSE device and permissions from the Docker host. For those operations, add `--cap-add SYS_ADMIN --device /dev/fuse` to the Docker options where supported. Some hosts may require additional Docker security configuration or `--privileged` for those mounts. Scanning the quickstart PCAP and starting the server work with ordinary Docker permissions.
 
 When entering an existing container, use `docker exec -it -u mulder <container> bash`.
 `docker exec` bypasses the entrypoint's user switch; investigations run as root are
@@ -273,14 +331,14 @@ the underlying diagnostic if a subprocess exits with a generic error.
 
 ### Using an Anthropic API Key
 
-The simplest configuration passes your API key as an environment variable:
+Export `ANTHROPIC_API_KEY` in the host shell before starting the investigation. Docker passes it through to the container:
 
 ```bash
-docker run -it --privileged \
-  -v /path/to/evidence:/evidence:ro \
-  -v ~/mulder-cases:/home/mulder/.mulder/cases \
-  -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
-  ghcr.io/calebevans/mulder:1.6.2
+docker run --rm -i \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
+  -e ANTHROPIC_API_KEY \
+  ghcr.io/calebevans/mulder:1.6.2 mulder investigate /evidence my-case-id
 ```
 
 ### Using Google Cloud Vertex AI
@@ -288,18 +346,19 @@ docker run -it --privileged \
 To route requests through Vertex AI, mount your GCP credentials file into the container and set the Vertex environment variables:
 
 ```bash
-docker run -it --privileged \
-  -v /path/to/evidence:/evidence:ro \
-  -v ~/mulder-cases:/home/mulder/.mulder/cases \
+docker run --rm -i \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e CLAUDE_CODE_USE_VERTEX=1 \
   -e CLOUD_ML_REGION=us-east5 \
   -e ANTHROPIC_VERTEX_PROJECT_ID=your-gcp-project-id \
   -e GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcloud-creds.json \
   -v ~/.config/gcloud/application_default_credentials.json:/tmp/gcloud-creds.json:ro \
-  ghcr.io/calebevans/mulder:1.6.2
+  ghcr.io/calebevans/mulder:1.6.2 mulder investigate /evidence my-case-id \
+    --model claude-opus-4-6 --executor-model claude-haiku-4-5
 ```
 
-Model IDs are passed through to the SDK exactly as specified, with no automatic translation or mapping. When using Vertex, you must provide the full Vertex model ID including the `@version` suffix (e.g. `--model claude-opus-4-6@20250514`). If you omit `--model`, the built-in defaults (`claude-opus-4-6` for planner/analyst, `claude-haiku-4-5` for executor) are used.
+Mulder passes the model IDs to the SDK as specified. Choose models enabled for your project and region, and use the exact Vertex IDs, including a version suffix when the selected model requires one. See [Google Cloud's Claude model IDs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/use-claude).
 
 | Variable | Description |
 |----------|-------------|
@@ -312,21 +371,22 @@ If you use Application Default Credentials (ADC) from `gcloud auth application-d
 
 ### Using Amazon Bedrock
 
-Pass your AWS credentials and region as environment variables:
+Export your AWS credentials in the host shell and select a region with access to your model:
 
 ```bash
-docker run -it --privileged \
-  -v /path/to/evidence:/evidence:ro \
-  -v ~/mulder-cases:/home/mulder/.mulder/cases \
+docker run --rm -i \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e CLAUDE_CODE_USE_BEDROCK=1 \
   -e AWS_REGION=us-east-1 \
-  -e AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID \
-  -e AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY \
-  -v ~/.aws:/home/mulder/.aws \
-  ghcr.io/calebevans/mulder:1.6.2
+  -e AWS_ACCESS_KEY_ID \
+  -e AWS_SECRET_ACCESS_KEY \
+  -e AWS_SESSION_TOKEN \
+  ghcr.io/calebevans/mulder:1.6.2 mulder investigate /evidence my-case-id \
+    --model us.anthropic.claude-opus-4-6-v1 --executor-model us.anthropic.claude-haiku-4-5-20251001-v1:0
 ```
 
-Model IDs are passed through to the SDK exactly as specified, with no automatic translation or mapping. When using Bedrock, you must provide the full Bedrock model ID with the `us.anthropic.` prefix (e.g. `--model us.anthropic.claude-opus-4-6`). If you omit `--model`, the built-in defaults (`claude-opus-4-6` for planner/analyst, `claude-haiku-4-5` for executor) are used.
+Use the full Bedrock model or inference profile IDs available in your region. The example uses US cross-region profiles. See the [Amazon Bedrock model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-anthropic.html).
 
 | Variable | Description |
 |----------|-------------|
@@ -334,20 +394,17 @@ Model IDs are passed through to the SDK exactly as specified, with no automatic 
 | `AWS_REGION` | AWS region with Bedrock Claude model access |
 | `AWS_ACCESS_KEY_ID` | AWS access key |
 | `AWS_SECRET_ACCESS_KEY` | AWS secret key |
+| `AWS_SESSION_TOKEN` | Session token for temporary credentials |
 
-If you prefer file-based credentials, mount your whole `~/.aws` directory read-write at `/home/mulder/.aws` (as in the example above) instead of passing keys. This works for both static profiles in `~/.aws/credentials` and `aws login` sessions from AWS CLI 2.36+: the login token cache lives under `~/.aws/login/cache`, so the mount must be writable for the container to refresh it. The same mount serves `bedrock/` models routed through the LiteLLM proxy (see [Using Non-Anthropic Models via LiteLLM](#using-non-anthropic-models-via-litellm)).
+For a static AWS profile, add `-v "$HOME/.aws:/home/mulder/.aws:ro"` in place of the credential environment flags. For an `aws login` session (AWS CLI 2.36+), a compatible SDK needs a read-write mount to refresh tokens in `~/.aws/login/cache`. See the [AWS login credentials provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-login-credentials.html). The same paths apply to `bedrock/` models routed through the LiteLLM proxy.
+
+The full image runs Mulder as UID/GID 1000:1000 and its entrypoint leaves `.aws` permissions alone. The corresponding host identity under Docker's UID/GID mapping needs traversal access to the mounted directories and read access to the profile and credential files. Token refresh also needs write and traversal access to the cache directory and sufficient access to update its files. If your private AWS directory is inaccessible to that identity, use the environment-based launcher above. Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` and include `AWS_SESSION_TOKEN` for temporary credentials.
 
 ### Using Your Own YARA Rules
 
 Mulder scans with the [signature-base](https://github.com/Neo23x0/signature-base) rules by default. To add your own, point `MULDER_YARA_RULES` at a rule file or a directory of `.yar` / `.yara` files (several paths can be given, separated like `PATH`). Directories are searched recursively.
 
-In the container that variable is already set to `/rules/yara`, so mounting a directory there is enough:
-
-```bash
-docker run ... \
-  -v /path/to/my-yara-rules:/rules/yara:ro \
-  ghcr.io/calebevans/mulder ...
-```
+The container sets `MULDER_YARA_RULES=/rules/yara`. Add the Docker mount option `-v "/path/to/my-yara-rules:/rules/yara:ro"` before the image name.
 
 On a native install, set the variable before running mulder:
 
@@ -361,7 +418,7 @@ Rule files that happen to be in the evidence directory are never loaded.
 
 ## Starting an Investigation
 
-Once the container is running, launch a full autonomous investigation with `mulder investigate`. The command takes two positional arguments: the evidence path and a case ID:
+For a native investigation, pass the evidence path and a case ID to `mulder investigate`. For Docker, include the command in the [container invocation](#running-a-container).
 
 ```bash
 mulder investigate /evidence my-case
@@ -598,14 +655,13 @@ Models LiteLLM knows keep their id as given.
 
 Where a config file is awkward, such as a container run, the same three keys
 are read from the environment and applied to every proxy model in the run
-(a coarse knob meant for single-model runs; env wins over the file):
+(a setting for single-model runs that takes precedence over the file). Add these
+options before the image name in a Docker investigation command:
 
-```bash
-docker run ... \
-  -e MULDER_MODEL_CONTEXT_WINDOW=262144 \
-  -e MULDER_MODEL_MAX_OUTPUT_TOKENS=32768 \
-  -e MULDER_MODEL_REASONING=true \
-  mulder investigate /evidence my-case --model bedrock/us.moonshotai.kimi-k3
+```text
+-e MULDER_MODEL_CONTEXT_WINDOW=262144
+-e MULDER_MODEL_MAX_OUTPUT_TOKENS=32768
+-e MULDER_MODEL_REASONING=true
 ```
 
 ### Custom LiteLLM Configuration
@@ -979,7 +1035,7 @@ Runs a full multi-phase forensic investigation.
 | `--max-compactions` | `3` | Continuations allowed per role session after a turn limit (the session is resumed) or context exhaustion (a new session); `0` disables. The extraction analyst runs one session per investigation question and then a consolidation session, and each of those is a role session of its own (see [One Analyst Session per Question](#one-analyst-session-per-question)). Also settable via `MULDER_MAX_COMPACTIONS` (the flag wins) |
 | `--wrapup` / `--no-wrapup` | on | At a turn limit, resume the session where it stopped, with its conversation intact, instead of replacing it. `--no-wrapup` restarts cold. Also settable via `MULDER_WRAPUP=0` (the flag wins). See [When a Session Runs Out of Turns](#when-a-session-runs-out-of-turns) |
 | `--max-tokens` | None | Token budget for the whole run: input, output, cache-write and cache-read tokens of every session and model. Unset means no limit. Also settable via `MULDER_MAX_TOKENS` (the flag wins). See [Limiting Token Use](#limiting-token-use) |
-| `--db-dir` | `~/.mulder/cases` | Case database directory |
+| `--db-dir` | `MULDER_DB_DIR` or `~/.mulder/cases` | Case database directory |
 | `--cwd` | `~/.mulder/workspace` | Working directory for agent sessions. Also settable via `MULDER_CWD`; the container sets it to `/mulder-investigation`. Created on first use, along with a default `.mcp.json` |
 | `--proxy-config` | None | LiteLLM config YAML for custom model routing |
 | `--show-cli-stderr` | off | Stream agent CLI diagnostics to the dashboard and `orchestrator.log` |
@@ -1045,14 +1101,16 @@ interrupted download is simply redone on the next run.
 mulder serve [OPTIONS]
 ```
 
-Starts the MCP server standalone. Normally invoked automatically by the orchestrator.
+Starts the MCP server standalone. The bundled orchestrator also launches it using stdio. An explicit `--db-dir` overrides `MULDER_DB_DIR`.
+
+For native Streamable HTTP on loopback, run `mulder serve --transport streamable-http` and connect to `http://127.0.0.1:8000/mcp`. If you set a nonempty `MULDER_HTTP_TOKEN` in the server environment, configure the client to send `Authorization: Bearer <token>` on every HTTP request. Without a token, the server warns and any reachable client can call the tools. Clients of the same server process share its active case. Plain HTTP carries the token and traffic without transport encryption. Binding to a non-loopback address with `--host` disables the SDK's default DNS-rebinding protection.
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--case-id` | None | Pre-load an existing case on startup |
-| `--db-dir` | `~/.mulder/cases` | Directory for case databases and audit logs |
+| `--db-dir` | `MULDER_DB_DIR` or `~/.mulder/cases` | Directory for case databases and audit logs |
 | `--transport` | `stdio` | MCP transport (`stdio` or `streamable-http`) |
-| `--host` | `127.0.0.1` | Bind address for `streamable-http`. Set `MULDER_HTTP_TOKEN` to require `Authorization: Bearer <token>` on every request; without it the HTTP transport is unauthenticated and a warning is logged |
+| `--host` | `127.0.0.1` | Bind address for `streamable-http` only |
 | `--workers` | `8` | Concurrent tool execution threads |
 | `--mem-limit` | `90` | Memory usage % threshold (0 to disable) |
 | `--cpu-limit` | `90` | CPU usage % threshold (0 to disable) |
@@ -1063,11 +1121,11 @@ Starts the MCP server standalone. Normally invoked automatically by the orchestr
 mulder report <case_id> [OPTIONS]
 ```
 
-Regenerates reports (Markdown, HTML, PDF) offline from an existing case database.
+Regenerates Markdown and best-effort HTML offline from an existing case database, writing both alongside the database.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--db-dir` | `~/.mulder/cases` | Directory containing case databases |
+| `--db-dir` | `MULDER_DB_DIR` or `~/.mulder/cases` | Directory containing case databases |
 
 ### `mulder export-iocs`
 
@@ -1075,12 +1133,15 @@ Regenerates reports (Markdown, HTML, PDF) offline from an existing case database
 mulder export-iocs <case_id> [OPTIONS]
 ```
 
-Exports IOCs from a completed case.
+Exports IOCs from findings in an existing case.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--db-dir` | `~/.mulder/cases` | Directory containing case databases |
-| `--format` | `stix` | Output format (`stix` or `csv`) |
+| `--db-dir` | `MULDER_DB_DIR` or `~/.mulder/cases` | Directory containing case databases |
+| `--format` | `all` | `stix`, `csv`, or `all` (both) |
+| `--output-dir` | Case database directory | Destination directory |
+
+The output files are `{case_id}.iocs.csv` and `{case_id}.iocs.stix.json`. An explicit `--db-dir` overrides `MULDER_DB_DIR`. An explicit `--output-dir` changes where exports are written.
 
 ### `mulder export-navigator`
 
@@ -1088,11 +1149,15 @@ Exports IOCs from a completed case.
 mulder export-navigator <case_id> [OPTIONS]
 ```
 
-Generates a MITRE ATT&CK Navigator layer from a completed case.
+Generates a MITRE ATT&CK Navigator layer from findings in an existing case.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--db-dir` | `~/.mulder/cases` | Directory containing case databases |
+| `--db-dir` | `MULDER_DB_DIR` or `~/.mulder/cases` | Directory containing case databases |
+| `--output-dir` | Case database directory | Destination directory |
+| `--domain` | `enterprise-attack` | `enterprise-attack` or `ics-attack` |
+
+The output file is `{case_id}.navigator.json` when findings contain technique IDs. An explicit `--db-dir` overrides `MULDER_DB_DIR`. An explicit `--output-dir` changes where the layer is written.
 
 ## Understanding the Output
 
@@ -1103,7 +1168,7 @@ After an investigation completes, all artifacts are written to the cases directo
 | File | Description |
 |------|-------------|
 | `{case_id}.db` | SQLite database with all indexed evidence, findings, and metadata |
-| `{case_id}.audit.jsonl` | Append-only audit log recording every tool invocation with parameters and timestamps |
+| `{case_id}.audit.jsonl` | Append-only case audit log with recorded tool invocations, parameters and timestamps |
 | `{case_id}.model_usage.json` | Tokens each model reported during `mulder investigate`: input, output, cache-write input and cache-read input |
 
 ### Reports
@@ -1112,7 +1177,6 @@ After an investigation completes, all artifacts are written to the cases directo
 |------|-------------|
 | `{case_id}.report.md` | Markdown report for plain-text review |
 | `{case_id}.report.html` | Self-contained HTML report with dark/light theme and sidebar navigation |
-| `{case_id}.report.pdf` | PDF report for formal distribution |
 
 All report formats include an executive summary, severity overview, evidence integrity hashes, attack timeline, detailed findings with MITRE ATT&CK mappings, IOC tables, audit metrics, and a sources appendix.
 
@@ -1136,7 +1200,7 @@ Read that sentence as written. It is a statement about the sources that were ind
 
 | File | Description |
 |------|-------------|
-| `{case_id}.stix.json` | STIX 2.1 IOC bundle |
+| `{case_id}.iocs.stix.json` | STIX 2.1 IOC bundle |
 | `{case_id}.iocs.csv` | CSV IOC export |
 | `{case_id}.navigator.json` | MITRE ATT&CK Navigator layer (load in the [Navigator web app](https://mitre-attack.github.io/attack-navigator/)) |
 
@@ -1164,14 +1228,14 @@ still prints legacy `Step N/M` output, set `DOCKER_BUILDKIT=1 docker build ...`.
 Without BuildKit the build fails with
 `failed to parse platform : "" is an invalid OS component of ""`.
 
-Then run with the same volume mounts, substituting `mulder:dev` for the registry image:
+Use the same [volume mounts](#volume-mounts) and [Anthropic setup](#using-an-anthropic-api-key) with the local `mulder:dev` image:
 
 ```bash
-docker run -it --privileged \
-  -v /path/to/evidence:/evidence:ro \
-  -v ~/mulder-cases:/home/mulder/.mulder/cases \
-  -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
-  mulder:dev
+docker run --rm -i \
+  --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
+  --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
+  -e ANTHROPIC_API_KEY \
+  mulder:dev mulder investigate /evidence my-case-id
 ```
 
 A `Makefile` is included for convenience. Run `make all` for pre-commit checks
