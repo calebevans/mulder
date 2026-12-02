@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Verify the signed publisher
         run: bash scripts/install-mcp-publisher.sh "$RUNNER_TEMP/publisher"
       - name: Verify the release and render the payload
@@ -126,7 +126,7 @@ jobs:
           test "$actual" = "$APPROVED_SHA256"
           python3 scripts/render-mcp-registry.py verify-approval \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ENVIRONMENT_ID" "$actual"
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Verify the signed publisher
         run: bash scripts/install-mcp-publisher.sh "$RUNNER_TEMP/publisher"
       - name: Submit the approved payload
