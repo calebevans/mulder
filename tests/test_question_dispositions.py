@@ -21,6 +21,7 @@ from click.testing import CliRunner
 import mulder.server.app as server_app
 from mulder import questions as rules
 from mulder.audit import AuditLog
+from mulder.citations import is_citable
 from mulder.cli import cli
 from mulder.db import CaseDB
 from mulder.models import AuditSummary, CaseMetadataRow, Finding, Question, SourceRow
@@ -38,12 +39,10 @@ from mulder.server.app import _tool_dispatch_sync
 from mulder.server.extract_helpers import extract_and_index
 from mulder.server.tool_access import ALL_ROLES, ANALYSTS, Role, get_tools_for_role
 from mulder.server.tools.findings import (
-    _FINDING_TOOLS,
     _MIN_NON_NEGATIVE_FINDINGS,
     _NEGATIVE_PREFIX,
     _NON_EVENT_PREFIXES,
     _evaluate_finalize_gates,
-    _is_citable,
 )
 
 AUDITS = {"audit_evidence_coverage": 1, "audit_tool_coverage": 1}
@@ -551,7 +550,7 @@ def test_resolving_is_bookkeeping_and_cannot_be_cited_as_evidence(case: _Case) -
     )
 
     assert resolved["open_questions"] == 0
-    assert not _is_citable(server_app.get_ctx().audit, resolved["tool_call_id"])
+    assert not is_citable(server_app.get_ctx().audit, resolved["tool_call_id"])
 
 
 def test_a_question_reopens_when_its_finding_goes_and_can_be_resolved_again(case: _Case) -> None:
@@ -1013,17 +1012,21 @@ def _resolve(question_id: str, resolution: str, *finding_ids: str) -> dict[str, 
 def test_a_finding_that_examined_no_evidence_cannot_answer_or_rule_out_a_question(
     case: _Case, tool: str, kwargs: dict[str, Any]
 ) -> None:
-    """A bookkeeping call is a real, successful call, and it looked at nothing."""
+    """Historical findings can still hold bookkeeping calls rejected for new writes."""
     (question_id,) = case.ask("Was there a remote logon?")
     bookkeeping = str(_tool(tool, **kwargs)["tool_call_id"])
-    hollow = case.finding("[NEGATIVE] Nothing found", bookkeeping, "evtx.security")
+    search = case.searched("4624")
+    hollow = case.finding("[NEGATIVE] Nothing found", search, "evtx.security")
     # The same call wrapped in a batch: an aggregate is only what its children are.
     server_app.get_ctx().audit.log_tool_call(
         "tc_batch", "run_parallel", {}, "hash", sub_calls=[bookkeeping]
     )
-    batched = case.finding("[NEGATIVE] Nothing found in a batch", "tc_batch", "evtx.security")
+    batched = case.finding("[NEGATIVE] Nothing found in a batch", search, "evtx.security")
     # A positive answer is held to the same standard as a negative one.
-    ordinary = case.finding("Workstation looks ordinary", bookkeeping, "evtx.security")
+    ordinary = case.finding("Workstation looks ordinary", search, "evtx.security")
+    db = server_app.get_ctx().db
+    for finding_id, ref in ((hollow, bookkeeping), (batched, "tc_batch"), (ordinary, bookkeeping)):
+        assert db.update_finding(finding_id, evidence_refs=[ref])
 
     for resolution, finding_id in (
         ("ruled_out", hollow),
@@ -1041,23 +1044,26 @@ def test_a_finding_that_examined_no_evidence_cannot_answer_or_rule_out_a_questio
 
 def test_one_call_that_examined_evidence_is_what_a_ruled_out_answer_needs(case: _Case) -> None:
     (question_id,) = case.ask("Was there a remote logon?")
-    refs = [str(_tool("list_sources")["tool_call_id"]), case.searched("4624")]
+    search = case.searched("4624")
     finding_id = _tool(
         "submit_finding",
         title="[NEGATIVE] No remote logon on WS01",
         description="Searched evtx.security for 4624.",
         severity="info",
         confidence="inference",
-        evidence_refs=refs,
+        evidence_refs=[search],
         sources=["evtx.security"],
     )["finding_id"]
+    # An otherwise valid historical finding can retain an auxiliary bad reference.
+    bookkeeping = str(_tool("list_sources")["tool_call_id"])
+    assert server_app.get_ctx().db.update_finding(finding_id, evidence_refs=[bookkeeping, search])
 
     assert _resolve(question_id, "ruled_out", finding_id)["status"] == "resolved"
 
 
 def test_the_tools_that_examine_no_evidence_are_real_and_include_the_findings_tools() -> None:
     assert set(_tool_dispatch_sync) >= rules.NO_EVIDENCE_TOOLS
-    assert _FINDING_TOOLS <= rules.NO_EVIDENCE_TOOLS
+    assert rules.FINDING_BOOKKEEPING_TOOLS <= rules.NO_EVIDENCE_TOOLS
     # A lookup against outside services; it reads nothing in the case.
     assert "enrich_iocs" in rules.NO_EVIDENCE_TOOLS
     assert not {"search", "get_raw_output", "run_fls", "run_parallel"} & rules.NO_EVIDENCE_TOOLS

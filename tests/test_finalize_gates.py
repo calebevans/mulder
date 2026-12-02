@@ -7,6 +7,8 @@ via ``_tool_dispatch_sync`` (bypassing the async MCP wrapper).
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -20,7 +22,7 @@ from mulder.audit import AuditLog
 from mulder.cli import cli
 from mulder.db import CaseDB
 from mulder.models import AuditSummary, CaseMetadataRow, Finding, SourceRow
-from mulder.report.provenance import RUN_ID_ENV, run_report_written
+from mulder.report.provenance import RUN_ID_ENV, current_run_artifacts, run_report_written
 from mulder.server.app import _tool_dispatch_sync
 from mulder.server.tools.findings import _evaluate_finalize_gates
 
@@ -801,12 +803,23 @@ def test_fresh_explicit_conflict_is_refused_and_impact_is_separate(
     submit = _tool_dispatch_sync["submit_narrative"]
     finalize = _tool_dispatch_sync["finalize_report"]
 
-    for contradiction in ("Finding f_001: confirmed/high", "Confirmed data staging."):
+    for contradiction in (
+        "Finding f_001: confirmed/high",
+        "Finding f_001: confirmed/{{finding.f_001.severity}}",
+        "Confirmed data staging.",
+    ):
         result = submit(narrative=f"## Key Findings\n\n{contradiction}")
         assert "disagrees" in str(result["warnings"])
         assert "disagrees" in str(finalize()["error_message"])
         for text in _offline(tmp_path)[1:]:
             assert "disagrees" in text
+
+    for missing in (
+        "Finding f_missing: inference/medium",
+        "Confidence is {{finding.f_missing.confidence}}.",
+    ):
+        assert "missing finding f_missing" in str(submit(narrative=missing)["warnings"])
+        assert "missing finding f_missing" in str(finalize()["error_message"])
 
     result = submit(
         narrative=(
@@ -829,10 +842,22 @@ def test_legacy_reference_annotations_preserve_negative_search(
     audit.log_tool_call("tc_negative", "search", {"result_count": 0}, "sha256:x")
     audit.log_tool_call("tc_failed", "search", {}, "sha256:x", status="error")
     audit.log_tool_call("tc_unknown_batch", "run_parallel", {}, "sha256:x")
+    audit.log_tool_call("tc_summary", "get_investigation_summary", {}, "sha256:x")
+    audit.log_tool_call("tc_inner", "run_parallel", {}, "sha256:x", sub_calls=["tc_summary"])
+    audit.log_tool_call("tc_outer", "run_parallel", {}, "sha256:x", sub_calls=["tc_inner"])
     audit.log_tool_call(
-        "tc_mixed", "run_parallel", {}, "sha256:x", sub_calls=["tc_self", "tc_negative"]
+        "tc_mixed", "run_parallel", {}, "sha256:x", sub_calls=["tc_outer", "tc_negative"]
     )
-    refs = ["tc_self", "tc_negative", "tc_missing", "tc_failed", "tc_unknown_batch", "tc_mixed"]
+    refs = [
+        "tc_self",
+        "tc_negative",
+        "tc_missing",
+        "tc_failed",
+        "tc_unknown_batch",
+        "tc_summary",
+        "tc_outer",
+        "tc_mixed",
+    ]
     db.update_finding("f_001", evidence_refs=refs)
     _, md, html = _offline(tmp_path)
     for text in (md, html):
@@ -840,6 +865,8 @@ def test_legacy_reference_annotations_preserve_negative_search(
         assert "tc_missing (Unverifiable: call absent" in text
         assert "tc_failed (Invalid: failed call)" in text
         assert "tc_unknown_batch (Unverifiable: batch children unavailable)" in text
+        assert "tc_summary (Invalid: investigation bookkeeping call)" in text
+        assert "tc_outer (Invalid: batch contains no citable call)" in text
         assert "tc_negative" in text and "tc_negative (" not in text
         assert "tc_mixed" in text and "tc_mixed (" not in text
     assert {f.finding_id: f for f in db.get_findings()}["f_001"].evidence_refs == refs
@@ -889,3 +916,64 @@ def test_markdown_only_finalization_survives_a_failed_audit_append(
     assert run_report_written("test-case", tmp_path, "report-run")
     for text in _offline(tmp_path):
         assert "The original export contains Markdown only" in text
+
+
+def test_death_after_rename_leaves_files_that_require_verification(
+    tmp_path: Path, report_case: Any
+) -> None:
+    _, db = report_case
+    code = """
+import os
+import sys
+from pathlib import Path
+
+from mulder.db import CaseDB
+from mulder.server import app
+from mulder.server import tools
+
+finish = CaseDB.finish_report_attempt
+
+def interrupt(self, attempt_id, status, *args, **kwargs):
+    if status == "succeeded":
+        os._exit(79)
+    return finish(self, attempt_id, status, *args, **kwargs)
+
+CaseDB.finish_report_attempt = interrupt
+app.init_server(Path(sys.argv[1]), "test-case")
+app._tool_dispatch_sync["finalize_report"]()
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == 79, child.stderr
+    assert db.latest_report_attempt("report-run")["status"] == "running"
+    assert not run_report_written("test-case", tmp_path, "report-run")
+    (directory,) = (tmp_path / "test-case.reports").glob("finalized-*")
+    paths = sorted(directory.glob("*.report.*"))
+    assert [path.suffix for path in paths] == [".html", ".md"]
+    for path in paths:
+        text = path.read_text()
+        assert "Verify the successful attempt record" in text
+        assert "before treating this file as finalized" in text
+    assert "no recorded completion (possibly interrupted)" in _offline(tmp_path)[0]
+
+
+def test_older_verified_success_qualifies_when_latest_artifacts_are_damaged(
+    tmp_path: Path, report_case: Any
+) -> None:
+    finalize = _tool_dispatch_sync["finalize_report"]
+    first, second = finalize(), finalize()
+    assert first["status"] == second["status"] == "success"
+    Path(second["html_report_path"]).unlink()
+
+    assert current_run_artifacts("test-case", tmp_path, "report-run") == [
+        Path(first[key]) for key in ("report_path", "html_report_path")
+    ]
+    for text in _offline(tmp_path):
+        assert f"successfully finalized (attempt {first['finalization_attempt']})" in text
+        assert f"attempt {second['finalization_attempt']}" in text
+        assert "one or more original artifacts are missing or changed" in text

@@ -1180,6 +1180,9 @@ finalization was refused, skipped, failed, interrupted, or succeeded for the
 current revision. A prior success becomes stale after saved case inputs
 change. Legacy cases may have an unknown outcome or an audit record of a
 prior success whose snapshot and files cannot be verified.
+Before treating a shared file as finalized, verify its attempt and file
+digest against the originating case database. If a newer export is damaged,
+Mulder can still verify an earlier intact export of the same revision.
 
 | File | Description |
 |------|-------------|

@@ -8,7 +8,7 @@ from collections.abc import Iterator, Sequence
 from mulder.models import Finding
 
 _FIELD = re.compile(
-    r"(?i)(?:[-*] )?(?:Finding )?([\w-]+)[ \t]*[:—][ \t]*"
+    r"(?i)(?:[-*] )?(Finding )?([\w-]+)[ \t]*[:—][ \t]*"
     r"(confirmed|inference)[ \t]*/[ \t]*(critical|high|medium|low|info)\.?"
 )
 _PLACEHOLDER = re.compile(r"\{\{\s*finding\.([\w-]+)\.(severity|confidence)\s*\}\}")
@@ -49,11 +49,18 @@ def narrative_issues(
     by_title: dict[str, list[Finding]] = {}
     for finding in findings:
         by_title.setdefault(finding.title.casefold(), []).append(finding)
-    for line in _prose_lines(narrative):
+    for finding_id, _ in _PLACEHOLDER.findall(narrative):
+        if finding_id.casefold() not in by_id:
+            issues.append(f"Narrative status placeholder names missing finding {finding_id}.")
+
+    rendered = render_finding_status(narrative, findings)
+    for line in _prose_lines(rendered):
         if declaration := _FIELD.fullmatch(line):
-            finding_id, confidence, severity = declaration.groups()
+            explicit, finding_id, confidence, severity = declaration.groups()
             target = by_id.get(finding_id.casefold())
-            if target and (confidence.casefold(), severity.casefold()) != (
+            if target is None and (explicit or finding_id.casefold().startswith("f_")):
+                issues.append(f"Narrative status declaration names missing finding {finding_id}.")
+            elif target and (confidence.casefold(), severity.casefold()) != (
                 target.confidence,
                 target.severity,
             ):
@@ -70,9 +77,6 @@ def narrative_issues(
                     f"Finding {matches[0].finding_id} is {matches[0].confidence}. "
                     "Its standalone narrative confidence statement disagrees."
                 )
-        for finding_id, _ in _PLACEHOLDER.findall(line):
-            if finding_id.casefold() not in by_id:
-                issues.append(f"Narrative status placeholder names missing finding {finding_id}.")
     return list(dict.fromkeys(issues))
 
 

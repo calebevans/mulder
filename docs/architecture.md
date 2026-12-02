@@ -887,15 +887,21 @@ The report gate and fallback verify the same durable success record. The case
 database tracks finalization attempts by investigation run, the saved case
 revision, the audited log prefix, and the hashes of emitted artifacts. A
 finalization for an earlier run or revision cannot satisfy this run's gate.
+If the latest export has missing or changed files, the gate can use an
+earlier verified finalization for the same run and revision.
 The fallback exports only when there is a database with at least one source
 or finding and no matching finalization for the run. Each finalization,
 partial export, and offline export uses a separate directory, so previous
 reports remain available. Offline rendering reports the observed lifecycle
 without performing finalization.
+An interrupted process may leave files after publication and before the
+database records success. The exported files identify the attempt and
+direct the reader to verify its success record and file digests.
 
 Narratives record the findings revision at submission. The renderer uses
 structured finding values for status placeholders and flags stale prose.
-Deterministic checks cover explicit finding status declarations. Free-form
+Deterministic checks cover explicit finding status declarations after
+structured status substitution. Free-form
 claims and case-level impact still require review. The self-contained HTML
 includes raw evidence excerpts and should be handled as evidence.
 

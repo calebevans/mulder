@@ -62,18 +62,36 @@ def _attempt_audit_matches(attempt: Mapping[str, Any], db: CaseDB) -> bool:
     )
 
 
+def _verified_success(
+    db: CaseDB, snapshot: int, run_id: str | None = None
+) -> tuple[Mapping[str, Any] | None, str]:
+    """Return the newest intact success and a diagnostic for a newer invalid one."""
+    attempts = db.report_attempts(run_id, successful=True)
+    latest_problem = ""
+    for index, attempt in enumerate(attempts):
+        attempt_id = attempt["attempt_id"]
+        if attempt["snapshot"] != snapshot or not _attempt_audit_matches(attempt, db):
+            problem = f"Prior finalization is stale for this snapshot (attempt {attempt_id})."
+        elif not artifacts_match(attempt, db.db_path.parent):
+            problem = (
+                f"Finalization was recorded for this revision (attempt {attempt_id}), "
+                "but one or more original artifacts are missing or changed."
+            )
+        else:
+            return attempt, latest_problem
+        if index == 0:
+            latest_problem = problem
+    return None, latest_problem
+
+
 def current_run_artifacts(case_id: str, directory: Path, run_id: str) -> list[Path]:
     """Return verified artifacts for this run's finalization of the saved case."""
     if not run_id or not (directory / f"{case_id}.db").is_file():
         return []
     with CaseDB(directory / f"{case_id}.db") as db:
-        attempt = db.latest_report_attempt(run_id, successful=True)
-        if (
-            attempt
-            and _attempt_audit_matches(attempt, db)
-            and artifacts_match(attempt, directory)
-            and attempt["snapshot"] == db.report_revisions()[0]
-        ):
+        snapshot = db.report_revisions()[0]
+        attempt, _ = _verified_success(db, snapshot, run_id)
+        if attempt and snapshot == db.report_revisions()[0]:
             return [directory / path for path in json.loads(attempt["artifacts"])]
     return []
 
@@ -90,7 +108,7 @@ def report_provenance(
 ) -> list[str]:
     """Describe the recorded outcome without elevating an offline render."""
     latest = db.latest_report_attempt(run_id)
-    success = db.latest_report_attempt(successful=True)
+    success, latest_problem = _verified_success(db, snapshot)
     notice = [
         f"Database snapshot export (offline rendering, without finalization). "
         f"Case revision {snapshot}."
@@ -107,19 +125,15 @@ def report_provenance(
             notice.append(
                 detail if status == "unattempted" else f"Finalization {status}. {detail}"
             )
+    if latest_problem:
+        notice.append(latest_problem)
     if success:
         attempt = success["attempt_id"]
-        if success["snapshot"] != snapshot or not _attempt_audit_matches(success, db):
-            notice.append(f"Prior finalization is stale for this snapshot (attempt {attempt}).")
-        elif artifacts_match(success, db.db_path.parent):
-            notice.append(f"This case revision was successfully finalized (attempt {attempt}).")
-            if not any(path.endswith(".html") for path in json.loads(success["artifacts"])):
-                notice.append("The original export contains Markdown only.")
-        else:
-            notice.append(
-                f"Finalization was recorded for this revision (attempt {attempt}), "
-                "but one or more original artifacts are missing or changed."
-            )
+        notice.append(f"This case revision was successfully finalized (attempt {attempt}).")
+        if not any(path.endswith(".html") for path in json.loads(success["artifacts"])):
+            notice.append("The original export contains Markdown only.")
+    elif latest_problem:
+        return notice
     elif any(
         row.get("tool_name") == "finalize_report" and row.get("status") in (None, "success")
         for row in audit.tool_call_entries()

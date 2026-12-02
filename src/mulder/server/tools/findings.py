@@ -26,8 +26,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from mulder.audit import AuditLog
-from mulder.citations import _FINDING_TOOLS as _FINDING_TOOLS
-from mulder.citations import _is_citable as _is_citable
+from mulder.citations import is_citable, uncitable_refs
 from mulder.models import AuditSummary, CaseMetadataRow, Finding, Question, SourceRow
 from mulder.patterns import SEVERITY_ORDER, is_evidence_source, source_is_cited
 from mulder.questions import MIN_NON_NEGATIVE_FINDINGS, open_questions, resolved_path
@@ -251,11 +250,6 @@ def _evaluate_finalize_gates(
     return gates
 
 
-def _uncitable_refs(audit: AuditLog, evidence_refs: list[str]) -> list[str]:
-    """Refs that are not a logged, successful call to an evidence tool."""
-    return [ref for ref in evidence_refs if not _is_citable(audit, ref)]
-
-
 def _sanitize_event_time(ts: str | None) -> tuple[str | None, str | None]:
     """Validate an event timestamp and nullify day-precision placeholders.
 
@@ -322,11 +316,11 @@ def submit_finding(
     tc_id = make_tool_call_id()
     t0 = time.monotonic()
 
-    invalid_refs = _uncitable_refs(ctx.audit, evidence_refs)
+    invalid_refs = uncitable_refs(ctx.audit, evidence_refs)
     if invalid_refs:
-        recent_ids = sorted(
-            ref for ref in ctx.audit.tool_call_ids if not _uncitable_refs(ctx.audit, [ref])
-        )[-10:]
+        recent_ids = sorted(ref for ref in ctx.audit.tool_call_ids if is_citable(ctx.audit, ref))[
+            -10:
+        ]
         resp = error_response(
             tc_id,
             "submit_finding",
@@ -476,10 +470,10 @@ def update_finding(
     if evidence_refs == []:
         evidence_refs = None  # a finding must keep >=1 ref; treat [] as "unchanged" (#239)
     if evidence_refs is not None:
-        invalid_refs = _uncitable_refs(ctx.audit, evidence_refs)
+        invalid_refs = uncitable_refs(ctx.audit, evidence_refs)
         if invalid_refs:
             recent_ids = sorted(
-                ref for ref in ctx.audit.tool_call_ids if not _uncitable_refs(ctx.audit, [ref])
+                ref for ref in ctx.audit.tool_call_ids if is_citable(ctx.audit, ref)
             )[-10:]
             resp = error_response(
                 tc_id,
@@ -775,8 +769,9 @@ def finalize_report() -> dict[str, object]:
             audit,
             revisions,
             [
-                f"Finalization export. Readiness gates passed for case revision {snapshot} "
-                f"(attempt {attempt_id})."
+                f"Finalization attempt {attempt_id}. Readiness gates passed for case "
+                f"revision {snapshot}. Verify the successful attempt record and file digest "
+                "in the case database before treating this file as finalized."
             ],
             kind="finalized",
             export_id=attempt_id,

@@ -1258,22 +1258,31 @@ class CaseDB:
     def latest_report_attempt(
         self,
         run_id: str | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Return the most recent attempt, optionally restricted to one run."""
+        attempts = self.report_attempts(run_id, limit=1)
+        return attempts[0] if attempts else None
+
+    def report_attempts(
+        self,
+        run_id: str | None = None,
         *,
         successful: bool = False,
-    ) -> Mapping[str, Any] | None:
-        """Return the most recent attempt, optionally restricted to a run or success."""
-        stmt = select(report_attempts_t).order_by(report_attempts_t.c.sequence.desc()).limit(1)
+        limit: int | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Return attempts newest first, with optional run and success filters."""
+        stmt = select(report_attempts_t).order_by(report_attempts_t.c.sequence.desc()).limit(limit)
         if run_id is not None:
             stmt = stmt.where(report_attempts_t.c.run_id == run_id)
         if successful:
             stmt = stmt.where(report_attempts_t.c.status == "succeeded")
         with self._engine.connect() as conn:
             try:
-                return cast(Mapping[str, Any] | None, conn.execute(stmt).mappings().first())
+                return [dict(row) for row in conn.execute(stmt).mappings()]
             except OperationalError as exc:
                 if "no such table: report_attempts" not in str(exc.orig):
                     raise
-                return None
+                return []
 
     def set_narrative(self, narrative: str) -> None:
         """Store or replace the investigation narrative in case metadata."""
