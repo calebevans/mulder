@@ -500,7 +500,7 @@ class EvidenceClassifier:
         seen: set[Path] = set()
         results: list[ClassifiedEvidence] = []
         for item in items:
-            stem = item.path.with_suffix("")
+            stem = item.path.parent / item.path.stem
             if stem in anchors:
                 if item.artifact_type == "disk_image" and item.path.suffix.lower() == ".e01":
                     if stem in seen:
