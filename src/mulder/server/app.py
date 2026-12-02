@@ -19,6 +19,7 @@ from typing import Any, ParamSpec, TypeVar
 import anyio
 from mcp.server.mcpserver import MCPServer
 
+from mulder import __version__
 from mulder.audit import AuditLog
 from mulder.db import CaseDB
 from mulder.index.correlator import Correlator
@@ -27,7 +28,7 @@ from mulder.server.tool_access import EXECUTORS, UNTHROTTLED, may_dispatch, tool
 
 logger = logging.getLogger(__name__)
 
-mcp = MCPServer("Mulder")
+mcp = MCPServer("Mulder", version=__version__)
 
 # ---------------------------------------------------------------------------
 # Concurrent tool execution: wrap every sync @mcp.tool() to run in a thread
