@@ -763,8 +763,8 @@ async def run_parallel(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     ``open_case`` and ``scan_evidence`` switch cases and cannot run here.
 
     Args:
-        tasks: List of objects, each with ``tool`` (tool name string) and
-            ``args`` (dict of keyword arguments for that tool).
+        tasks: List of objects, each with ``tool`` (a bare or ``mcp__mulder__``-prefixed
+            tool name) and optional ``args`` (dict of keyword arguments for that tool).
     """
     from uuid import uuid4
 
@@ -774,63 +774,75 @@ async def run_parallel(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     results: list[Any] = [None] * len(tasks)
     open_case_id = get_ctx().case_id if has_ctx() else None
 
-    async def _run_one(idx: int, tool_name: str, arguments: dict[str, Any]) -> None:
-        """Execute a single task and store its result at *idx*."""
+    def _prepare_call(
+        tool_name: str, arguments: dict[str, Any]
+    ) -> tuple[Callable[..., Any], dict[str, Any]] | str:
+        fn = _tool_dispatch.get(tool_name)
+        if fn is None:
+            return f"Unknown tool: {tool_name}"
+        # The other tasks run on the case open when the batch started.
+        if tool_name in _CASE_SWITCH_TOOLS:
+            return (
+                f"{tool_name} switches cases and cannot run inside run_parallel; call it directly."
+            )
+        # Nested dispatchers use the same calling session allowlist.
+        if not may_dispatch(tool_name):
+            logger.warning(
+                "run_parallel: refusing %s, not in the calling session's allowed tools",
+                tool_name,
+            )
+            return f"{tool_name} is not available through run_parallel"
+        arguments = fill_case_id(fn, arguments, open_case_id)
+        validated = validate_tool_args(fn, arguments)
+        if isinstance(validated, str):
+            return f"{tool_name}: {validated}"
+        return fn, validated
+
+    async def _run_one(
+        idx: int, tool_name: str, fn: Callable[..., Any], arguments: dict[str, Any]
+    ) -> None:
         token = current_batch_id.set(batch_id)
         try:
-            fn = _tool_dispatch.get(tool_name)
-            if fn is None:
-                results[idx] = {"error": f"Unknown tool: {tool_name}"}
-                return
-            # The other tasks run on the case open when the batch started.
-            if tool_name in _CASE_SWITCH_TOOLS:
-                results[idx] = {
-                    "error": f"{tool_name} switches cases and cannot run inside "
-                    "run_parallel; call it directly."
-                }
-                return
-            # Only tools the calling session itself may call can be dispatched
-            # from here; a nested dispatcher is held to the same rule.
-            if not may_dispatch(tool_name):
-                logger.warning(
-                    "run_parallel: refusing %s, not in the calling session's allowed tools",
-                    tool_name,
-                )
-                results[idx] = {"error": f"{tool_name} is not available through run_parallel"}
-                return
-            arguments = fill_case_id(fn, arguments, open_case_id)
-            validated = validate_tool_args(fn, arguments)
-            if isinstance(validated, str):
-                results[idx] = {"error": f"{tool_name}: {validated}"}
-                return
-            try:
-                results[idx] = await fn(**validated)
-            except Exception as exc:
-                logger.exception("run_parallel: %s failed", tool_name)
-                results[idx] = {"error": f"{tool_name} failed: {exc}"}
+            results[idx] = await fn(**arguments)
+        except Exception as exc:
+            logger.exception("run_parallel: %s failed", tool_name)
+            results[idx] = {"error": f"{tool_name} failed: {exc}"}
         finally:
             current_batch_id.reset(token)
 
-    for i, task in enumerate(tasks):
-        if not isinstance(task, dict) or "tool" not in task:
-            results[i] = {"error": f"Task {i} missing required 'tool' key"}
-
-    valid_tasks = [
-        (i, t)
-        for i, t in enumerate(tasks)
-        if results[i] is None and isinstance(t, dict) and "tool" in t
-    ]
-    parallel_tasks = [(i, t) for i, t in valid_tasks if t["tool"] not in _SEQUENTIAL_ONLY]
-    sequential_tasks = [(i, t) for i, t in valid_tasks if t["tool"] in _SEQUENTIAL_ONLY]
-
+    labels: list[str | None] = []
+    parallel_tasks: list[tuple[int, str, Callable[..., Any], dict[str, Any]]] = []
+    sequential_tasks: list[tuple[int, str, Callable[..., Any], dict[str, Any]]] = []
     t0 = time.monotonic()
 
-    async with anyio.create_task_group() as tg:
-        for i, task in parallel_tasks:
-            tg.start_soon(_run_one, i, task["tool"], task.get("args", {}))
+    for i, task in enumerate(tasks):
+        label = task.get("tool") if isinstance(task, dict) else None
+        labels.append(label if isinstance(label, str) else None)
+        if not isinstance(task, dict) or "tool" not in task:
+            results[i] = {"error": f"Task {i} missing required 'tool' key"}
+            continue
+        if not isinstance(label, str):
+            results[i] = {"error": f"Task {i} 'tool' must be a string"}
+            continue
+        arguments = task.get("args", {})
+        if not isinstance(arguments, dict) or any(not isinstance(key, str) for key in arguments):
+            results[i] = {"error": f"Task {i} 'args' must be an object with string keys"}
+            continue
+        tool_name = label.removeprefix("mcp__mulder__")
+        prepared = _prepare_call(tool_name, arguments)
+        if isinstance(prepared, str):
+            results[i] = {"error": prepared}
+            continue
+        fn, validated = prepared
+        queue = sequential_tasks if tool_name in _SEQUENTIAL_ONLY else parallel_tasks
+        queue.append((i, tool_name, fn, validated))
 
-    for i, task in sequential_tasks:
-        await _run_one(i, task["tool"], task.get("args", {}))
+    async with anyio.create_task_group() as tg:
+        for call in parallel_tasks:
+            tg.start_soon(_run_one, *call)
+
+    for call in sequential_tasks:
+        await _run_one(*call)
 
     elapsed_ms = (time.monotonic() - t0) * 1000
 
@@ -846,7 +858,7 @@ async def run_parallel(tasks: list[dict[str, Any]]) -> dict[str, Any]:
         ctx.audit.log_tool_call(
             tool_call_id=batch_id,
             tool_name="run_parallel",
-            params={"tasks": [t["tool"] for t in tasks]},
+            params={"tasks": labels},
             output_hash=hash_output(results),
             duration_ms=elapsed_ms,
             sub_calls=sub_call_ids,
@@ -858,8 +870,8 @@ async def run_parallel(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "batch_id": batch_id,
         "parallel_results": [
-            {"tool": tasks[i]["tool"], "result": _slim_result(results[i])}
-            for i in range(len(tasks))
+            {"tool": label, "result": _slim_result(result)}
+            for label, result in zip(labels, results, strict=True)
         ],
         "total_tasks": len(tasks),
     }
