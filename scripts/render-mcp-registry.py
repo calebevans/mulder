@@ -211,6 +211,7 @@ def verify_approval(run_id: str, attempt: str, environment_id: int, checksum: st
     require(current_id == environment_id, "The production environment changed after validation")
     reviews = gh_json("api", f"repos/{REPO}/actions/runs/{run_id}/approvals")
     expected = f"Approve MCP Registry {run_id} sha256:{checksum}"
+    # Pending entries carry comments without a deployment decision.
     matching = [
         review
         for review in reviews
@@ -218,6 +219,7 @@ def verify_approval(run_id: str, attempt: str, environment_id: int, checksum: st
             env["id"] == environment_id and env["name"] == ENVIRONMENT
             for env in review["environments"]
         )
+        and review.get("state") != "pending"
     ]
     require(
         len(matching) == 1

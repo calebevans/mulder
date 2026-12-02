@@ -11,6 +11,7 @@ from typing import Any
 from urllib.error import HTTPError
 
 import pytest
+import yaml
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/render-mcp-registry.py"
 spec = importlib.util.spec_from_file_location("render_mcp_registry", SCRIPT)
@@ -87,6 +88,10 @@ def test_release_source_requires_immutable_main_ancestor(
         "wrong-environment",
         "bypass",
         "rejected",
+        "pending-only",
+        "pending-approved",
+        "rejected-approved",
+        "unknown-approved",
         "wrong-user",
         "wrong-checksum",
         "ambiguous",
@@ -133,11 +138,19 @@ def test_publish_approval_is_bound_to_run_environment_reviewer_and_payload(
         assert route == f"repos/{registry.REPO}/actions/runs/{run_id}/approvals"
         if scenario == "unavailable":
             raise subprocess.CalledProcessError(1, ["gh", command, route])
-        return {"bypass": [], "ambiguous": [review, review]}.get(scenario, [review])
+        pending = {**review, "state": "pending", "comment": "Checking the artifact"}
+        return {
+            "bypass": [],
+            "ambiguous": [pending, review, review],
+            "pending-only": [pending],
+            "pending-approved": [pending, review],
+            "rejected-approved": [{**review, "state": "rejected"}, review],
+            "unknown-approved": [{**review, "state": "unknown"}, review],
+        }.get(scenario, [review])
 
     monkeypatch.setattr(registry, "gh_json", gh_json)
     attempt = "2" if scenario == "rerun" else "1"
-    if scenario == "valid":
+    if scenario in {"valid", "pending-approved"}:
         registry.verify_approval(run_id, attempt, 42, checksum)
     elif scenario == "unavailable":
         with pytest.raises(subprocess.CalledProcessError):
@@ -145,6 +158,46 @@ def test_publish_approval_is_bound_to_run_environment_reviewer_and_payload(
     else:
         with pytest.raises(ValueError, match="approval|environment|reviewer"):
             registry.verify_approval(run_id, attempt, 42, checksum)
+
+
+def test_workflow_prints_exact_approval_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = SCRIPT.parents[1]
+    workflow = yaml.safe_load((root / ".github/workflows/publish-mcp.yml").read_text())
+    (step,) = [
+        step for step in workflow["jobs"]["validate"]["steps"] if step.get("id") == "review"
+    ]
+    review = tmp_path / "review"
+    review.mkdir()
+    payload = b'{"version":"1.7.0"}\n'
+    (review / "server.json").write_bytes(payload)
+    checksum = registry.sha256(payload)
+    environment = {
+        "name": registry.ENVIRONMENT,
+        "id": 42,
+        "protection_rules": [
+            {"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"id": 33}}]}
+        ],
+    }
+    gh = tmp_path / "gh"
+    gh.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(environment)}'\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("APPROVED_SHA256", checksum)
+    summary = tmp_path / "summary"
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=root, check=True)
+    assert (
+        summary.read_text()
+        == f"Required approval comment: `Approve MCP Registry 123 sha256:{checksum}`\n"
+    )
+    assert output.read_text() == "environment_id=42\n"
 
 
 @pytest.mark.parametrize("scenario", ["recovered", "exhausted", "invalid", "timeout"])

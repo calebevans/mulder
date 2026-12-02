@@ -85,7 +85,8 @@ jobs:
           test "$actual" = "$APPROVED_SHA256"
           environment_id=$(python3 scripts/render-mcp-registry.py review-environment)
           echo "environment_id=$environment_id" >> "$GITHUB_OUTPUT"
-          echo "Required approval comment: `Approve MCP Registry $GITHUB_RUN_ID sha256:$actual`" \
+          printf 'Required approval comment: `Approve MCP Registry %s sha256:%s`\n' \
+            "$GITHUB_RUN_ID" "$actual" \
             >> "$GITHUB_STEP_SUMMARY"
 
   publish:
