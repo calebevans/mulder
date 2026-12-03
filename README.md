@@ -1,64 +1,71 @@
-<p align="right">
-  <a href="https://buymeacoffee.com/calebevans"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-black.png" alt="Buy Me a Coffee" height="36"></a>
-</p>
+# Mulder
 
-<div align="center">
+A local Model Context Protocol (MCP) server for **digital forensics and incident response**. Connect your MCP client to inspect evidence with established forensic tools and keep a searchable case database and tool-call audit trail.
 
-# mulder
-### 🏆 1st Place - SANS Institute [Find Evil Hackathon 2026](https://www.sans.org/press/announcements/sans-names-the-five-winners-of-find-evil-2026)
-</div>
+- Triage Windows event logs for suspicious logons and correlate them with execution artifacts.
+- Inspect packet captures for DNS queries and connections around an incident.
+- Catalog a collection of disk images, memory dumps and logs before deciding what to extract.
 
-Mulder takes a directory of forensic evidence (disk images, memory dumps, PCAPs, event logs) and runs a five-phase autonomous investigation with hard quality gates between each phase. It produces structured incident reports with MITRE ATT&CK mappings, IOC exports, and a case audit trail. An adversarial "Alternative Narrative" phase challenges every finding before the report is generated. Bundled agent sessions call typed MCP tools. The tool API validates evidence citations against recorded call IDs.
+[![Mulder DFIR on PyPI](https://img.shields.io/pypi/v/mulder-dfir)](https://pypi.org/project/mulder-dfir/)
+[![Mulder license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](https://github.com/calebevans/mulder/blob/main/LICENSE)
 
-## Results
+## Use as an MCP server
 
-Three models on the [NIST CFReDS Data Leakage Case](https://cfreds-archive.nist.gov/data_leakage_case/data-leakage-case.html) on the v1.5.2 release image, with the same evidence, prompts and tools. Each is scored item by item against the [published NIST answer key](https://cfreds-archive.nist.gov/data_leakage_case/leakage-answers.pdf) (20 ground-truth items; **full match** = the exact fact stated, **detection** = at least related evidence found, **false positives** = claims the answer key contradicts). Every report, log and scorecard is in the repo, unmodified from tool output.
+You need an MCP client that can launch a local **stdio** server and a running Docker Engine that supports `bind-recursive=disabled`. The dedicated [Mulder MCP image](https://github.com/calebevans/mulder/pkgs/container/mulder-mcp) is public. Release `1.6.4` supports Linux AMD64 and ARM64, with signed build provenance for the image index. The config below pins that release tag to the index digest in the [published MCP Registry manifest](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/1.6.4).
 
-| Model | Full match | Detection | False positives | Runtime per run |
-|-------|-----------:|----------:|----------------:|----------------:|
-| Claude Opus 4.6 (Anthropic) | 45% (45–50) | 95% (90–95) | 10% (5–10) | 68–79 min |
-| Kimi K3 (Bedrock, open weight) | 35% (35–50) | 90% (80–95) | 20% (20–25) | 52–70 min |
-| GLM-5 (Bedrock, open weight) | 20% (20–25) | 75% (75–90) | 20% (10–25) | 60–63 min |
+### 1. Prepare evidence and case directories
 
-Reports and scorecards for every run:
+Use two existing, absolute paths on the Docker daemon host. Keep them separate and non-overlapping, including through symlinks. Paths can contain spaces. Choose paths without commas or double quotes.
 
-| Model | Runs |
-|-------|------|
-| Claude Opus 4.6 | [run 1](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run1/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/opus-4.6-run1/ACCURACY-REPORT.md)) · [run 2](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run2/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/opus-4.6-run2/ACCURACY-REPORT.md)) · [run 3](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run3/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/opus-4.6-run3/ACCURACY-REPORT.md)) |
-| Kimi K3 | [run 1](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/kimi-k3-run1/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/kimi-k3-run1/ACCURACY-REPORT.md)) · [run 2](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/kimi-k3-run2/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/kimi-k3-run2/ACCURACY-REPORT.md)) · [run 3](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/kimi-k3-run3/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/kimi-k3-run3/ACCURACY-REPORT.md)) |
-| GLM-5 | [run 1](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/glm-5-run1/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/glm-5-run1/ACCURACY-REPORT.md)) · [run 2](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/glm-5-run2/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/glm-5-run2/ACCURACY-REPORT.md)) · [run 3](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/glm-5-run3/ndlc.report.html) ([scorecard](https://github.com/calebevans/mulder/blob/main/examples/ndlc-v1.5.2/glm-5-run3/ACCURACY-REPORT.md)) |
+- **Evidence** mounts at `/evidence`. UID/GID `1000:1000` must be able to traverse the directory and read its files. The mount is read-only and excludes nested filesystems. Mount a nested filesystem directly or stage a copy of the files to examine them.
+- **Cases** mounts at `/home/mulder/.mulder/cases` and persists across container restarts. UID/GID `1000:1000` needs write and traverse access, including access to existing case files and SQLite sidecars. On Linux with ordinary UID mapping, create a new dedicated directory with `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`.
 
-Claude Opus 4.6 ran with extended thinking; the open-weight models ran on Amazon Bedrock through Mulder's LiteLLM proxy (both with native reasoning; GLM-5 needs no per-model overrides). Each model was run three times and is shown as the median with the range in parentheses; every run is published. Models that were tried and are not recommended are left out of the table: MiniMax M2.5, DeepSeek V3.2 and Qwen3 235B (three runs each, at most 5% full match), and Mistral Large 3, Qwen3 Coder 480B, gpt-oss-120b, GLM-4.7, Kimi K2.5 and Kimi K2 Thinking (one or two runs each: no usable report, a collapsed catalog, or at or below 40% detection). Detection means the model surfaced the evidence; full match means it stated the exact serial, label, filename, timestamp or count the answer key lists. Older investigations of other datasets are still in the [examples directory](https://github.com/calebevans/mulder/blob/main/examples/README.md).
+For a reproducible first run, use the [guide's synthetic packet capture](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case). It creates a `smoke.pcap` with one DNS query, plus separate evidence and cases directories. Apply the case directory permissions above as needed.
 
-## How It Works
+### 2. Connect your client
 
-<p align="center">
-<img src="https://raw.githubusercontent.com/calebevans/mulder/main/docs/images/diagram.png" alt="Mulder Architecture and Security Boundaries" width="420">
-</p>
+Replace both example host paths. For clients that use `mcpServers` JSON, add this entry. In a client with separate fields, use `docker` as the command and enter the arguments in order.
 
-Each investigation runs through five phases with quality gates between them. Phases 2-4 use a plan-and-execute pipeline with three specialized roles (planner, executor, analyst) that can optionally be assigned to different models for cost optimization.
+```json
+{
+  "mcpServers": {
+    "mulder": {
+      "type": "stdio",
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "--mount", "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases",
+        "--mount", "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled",
+        "ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:bbcc9a72703019e529aa0ce57be1e9579e7ce0112c745d2c88cca05dc9f521f7"
+      ]
+    }
+  }
+}
+```
 
-1. **Catalog** - scan evidence directory, classify file types, identify distinct systems
-2. **Extraction** - run applicable forensic tools per system, index results into FTS5 database
-3. **Cross-System Analysis** - correlate events across systems, map MITRE ATT&CK techniques, deduplicate findings
-4. **Alternative Narrative** - challenge the primary narrative with counter-evidence, test alternative hypotheses, audit for tool and evidence coverage gaps
-5. **Report** - write the investigation narrative, generate Markdown/HTML reports, export IOCs and ATT&CK Navigator layers
+The image starts the stdio server by default. Keep `-i` so the client can send requests on stdin. A TTY would interfere with the protocol. Mulder starts without model-provider credentials.
 
-Each gate validates structural criteria (minimum sources indexed, findings submitted, MITRE mappings present, audit tools invoked). Failed gates trigger bounded phase retries; single-agent retries include gap-specific remediation instructions. A case where nothing happened passes a second way: every question the planners asked is resolved against findings, and the report states that no evidence of an incident was found in the evidence examined. See [Architecture](https://github.com/calebevans/mulder/blob/main/docs/architecture.md) for the full pipeline design.
+### 3. Scan your first case
 
-## Key Design Decisions
+With the synthetic capture mounted, ask your client:
 
-**Tool controls in bundled agent sessions.** The orchestrator disables Claude Code built-ins and filters MCP tools by role. Tool-specific validations and case audit records provide application-level controls. Standalone MCP clients choose their own tool approvals and can call registered tools with the filesystem permissions of the server process. See the [Security Model](https://github.com/calebevans/mulder/blob/main/docs/architecture.md#security-model).
+> Use Mulder's `scan_evidence` tool with `evidence_path` set to `/evidence` and `case_id` set to `quickstart-demo`. Tell me what it found.
 
-**Anti-hallucination at the API boundary.** Every finding must cite `evidence_refs` that are real `tool_call_id` values from the append-only audit log. The MCP server validates these references at submission time and rejects findings that cite nonexistent tool calls. Timestamps are validated as ISO-8601 and auto-nullified when they appear fabricated. This is enforced architecturally, not by prompting.
+Expect `status: success`, `smoke.pcap` in the evidence tree, `total_items: 1` and `type_summary: {"network_capture": 1}`. The scan records the file's SHA-256 and creates and activates `quickstart-demo`. Extraction runs when you call an extraction tool. After reconnecting with the same mounts, use `open_case` with `case_id: quickstart-demo` to resume. If a repeat scan returns `case_exists`, open the existing case or choose a fresh ID.
 
-**Adversarial self-review.** Phase 4 explicitly challenges the primary narrative before report generation. It formulates counter-hypotheses, searches for disconfirming evidence, and runs coverage audits to identify which tools were applicable but never invoked and which evidence sources were indexed but never cited.
+### Evidence access and native setup
 
-**Token efficiency.** The SRL-2018 investigation (11 systems, 120 GB, 1,508 tool calls across 336 minutes) consumed 698K tokens. For cost optimization, the three pipeline roles (planner, executor, analyst) can be assigned to different models - routing mechanical tool-calling to a cheaper model while preserving reasoning quality for analysis.
+Connect trusted clients. Tools can read files accessible to the server process, write case data and tool outputs, and run configured forensic helpers. Clients sharing a server process also share its active case. Your client controls what it sends to its model provider, and configured enrichment tools can send indicator data to external services when called. [Client permissions](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#client-permissions)
 
-## Quick Start
+For native stdio with uv and Python 3.11+, configure your client to run `uvx --from mulder-dfir==1.6.4 mulder serve`. For an existing install, use `mulder serve`. Pass absolute evidence paths on the server host and use `--db-dir` to choose where cases are saved. Individual extractors may need additional binaries or assets. The full container can also serve MCP with `mulder serve` after the image name. [Native and full-image client configurations](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server)
 
-### Install natively (SIFT Workstation, Debian/Ubuntu)
+## Run an autonomous investigation
+
+Mulder also includes an agent that takes an evidence directory through cataloging, extraction, cross-system analysis, alternative narrative and reporting. Quality gates check progress between phases, and findings must reference recorded tool calls. The agent tests alternative explanations before producing Markdown and HTML reports, a searchable SQLite case database and a JSONL audit log. You can export indicators of compromise and ATT&CK Navigator layers.
+
+### Install on SIFT, Debian or Ubuntu
+
+Configure a model provider for autonomous runs using the [provider guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#common).
 
 ```bash
 sudo apt install git sleuthkit yara p7zip-full binutils
@@ -67,13 +74,9 @@ mulder setup
 mulder investigate /path/to/evidence my-case-id
 ```
 
-`pipx` installs mulder into its own isolated virtualenv and puts the `mulder` command on your PATH; `uv tool install "mulder-dfir[forensics]"` works identically. The `forensics` extra pulls in Zircolite's runtime dependencies. If `mulder` is not found afterwards, open a new terminal — Ubuntu only adds `~/.local/bin` to `PATH` at login, and only if it already existed.
+Install `pipx` first, or use `uv tool install "mulder-dfir[forensics]"`. The `forensics` extra supplies Zircolite's Python dependencies. `mulder setup` downloads rule sets, signatures and helpers (~2.2 GB) as a regular user. See the [native install guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#native-install) for system dependencies and provider setup.
 
-On first run mulder creates a working directory at `~/.mulder/workspace` (override with `--cwd` or `MULDER_CWD`) and writes a default `.mcp.json` into it. Case databases and reports go to `~/.mulder/cases` (override with `--db-dir`).
-
-`mulder setup` downloads everything mulder owns - rule sets, signatures, and helper binaries - in one run (~2.2 GB, no `sudo`, refuses to run as root). It pins the same versions the container image uses. The rest of the forensic toolchain (Sleuth Kit, plaso, Zeek, `dotnet`) is your OS's job; SIFT already provides all of it except the `yara` binary above. See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#native-install) for the full picture. The container remains available if you would rather not install anything at all.
-
-### Run with Docker
+### Run the full image with Docker
 
 With Docker running, export `ANTHROPIC_API_KEY` in your shell for this investigation. Replace `/absolute/evidence` with an existing host directory. Use a dedicated case directory that does not overlap the evidence directory. The mount template supports spaces in both paths. Use paths without commas or double quotes. The full image's entrypoint adjusts case directory ownership and permissions. Use Docker Engine with support for `bind-recursive=disabled`, which excludes nested evidence mounts.
 
@@ -88,70 +91,25 @@ docker run --rm -i \
 
 See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#running-a-container) for Vertex AI, Bedrock, and disk operations that need FUSE.
 
-### Use as an MCP server
+## Investigation benchmarks
 
-Start the published full Docker image with `mulder serve`, or run `uvx --from mulder-dfir==1.6.4 mulder serve` with uv and Python 3.11 or newer. Server startup needs no provider credentials. The Docker stdio client launcher keeps stdin open with `-i` and omits the TTY flag. Use the [Docker or native client configuration](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server) and [open your first case](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) with a synthetic PCAP. The dedicated [MCP-only image](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#mcp-only-image) provides a smaller stdio launcher.
+Mulder scored reports from the v1.5.2 **autonomous agent** against the independent [NIST CFReDS Data Leakage Case](https://cfreds-archive.nist.gov/data_leakage_case/data-leakage-case.html) and its [published answer key](https://cfreds-archive.nist.gov/data_leakage_case/leakage-answers.pdf). The runs used the same evidence, prompts and tools. Across 20 ground-truth items, **full match** means the report stated the exact fact, **detection** includes related evidence, and **false positives** are claims the key contradicts.
 
-### Case Briefing (Optional)
+| Model | Full match | Detection | False positives | Runtime per run |
+|-------|-----------:|----------:|----------------:|----------------:|
+| Claude Opus 4.6 (Anthropic) | 45% (45–50) | 95% (90–95) | 10% (5–10) | 68–79 min |
+| Kimi K3 (Bedrock, open weight) | 35% (35–50) | 90% (80–95) | 20% (20–25) | 52–70 min |
+| GLM-5 (Bedrock, open weight) | 20% (20–25) | 75% (75–90) | 20% (10–25) | 60–63 min |
 
-Drop a `MULDER.md` file in your evidence directory to provide case context:
+Scores are medians with ranges across three runs per model. Claude Opus 4.6 used extended thinking. The two open-weight models used native reasoning on Amazon Bedrock through LiteLLM. Additional tested models were omitted from the table after low scores, incomplete catalogs or unusable reports. These measurements apply to this dataset, agent release and model setup. See the [benchmark records](https://github.com/calebevans/mulder/blob/main/examples/README.md) for all nine runs, logs, reports, scorecards and earlier investigations, or open an [example NIST case report](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run1/ndlc.report.html).
 
-```markdown
-## What We Know
-- The network was breached on March 15
-- Suspect account: jsmith
+## Documentation and support
 
-## What We're Looking For
-- How did the attacker gain initial access?
-- Was data exfiltrated?
-```
+- [Usage guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md) for installation, providers, case briefings and CLI options.
+- [Tool reference](https://github.com/calebevans/mulder/blob/main/docs/tool-manifest.md) for tool inputs and outputs.
+- [Architecture and security model](https://github.com/calebevans/mulder/blob/main/docs/architecture.md) for the pipeline, quality gates and trust boundaries.
+- [Contributing tools](https://github.com/calebevans/mulder/blob/main/docs/adding-tools.md) and [forensics glossary](https://github.com/calebevans/mulder/blob/main/docs/glossary.md).
 
-The briefing is injected into every investigation phase, guiding tool selection, analysis focus, and report framing. See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#case-briefing) for details.
+Mulder took first place in the SANS Institute [Find Evil Hackathon 2026](https://www.sans.org/press/announcements/sans-names-the-five-winners-of-find-evil-2026). You can [support the author, Caleb Evans](https://buymeacoffee.com/calebevans).
 
-## Forensic Tools
-
-Mulder integrates 35+ open-source forensic tools exposed as 140+ typed MCP operations:
-
-| Category | Tools |
-|----------|-------|
-| Memory | Volatility 3 (14 plugins) |
-| Disk | Sleuthkit, Plaso, foremost, PhotoRec, Scalpel |
-| Windows artifacts | EZ Tools (Prefetch, Amcache, ShimCache, MFT, USN Journal, Jump Lists, Shellbags, SRUM), RegRipper, Hayabusa (3,700+ Sigma rules), Chainsaw |
-| Triage collections | KAPE target output, Velociraptor offline collections and UAC output, read in place by the disk and Windows artifact tools |
-| Linux | LVM and XFS volumes read through dfVFS (Plaso's command-line tools), systemd journal, wtmp/btmp, syslog and shell history, persistence locations |
-| Event logs | python-evtx, Zircolite, evtx_dump (records recovered after a log was cleared) |
-| Network | tshark, Zeek, Suricata, tcpflow, tcpxtract, nfdump (NetFlow) |
-| Malware | YARA, CAPA, FLOSS, ClamAV, radare2, Detect-It-Easy&nbsp;\* |
-| Documents | oletools, PDF tools, pst-utils |
-| Mobile | ALEAPP, iLEAPP, MVT |
-| Ransomware | Encryption timeline from the USN journal and MFT, offline family hints (Splunk lookups, ThreatLabz ransom notes), remote access tools (LOLRMM catalog) and their logs, Hayabusa logon summary |
-| Cloud and CI | Sigma rules over cloud audit logs (GCP, GitHub, AWS, Microsoft 365), sign-in, persistence and mailbox-access summaries for Microsoft 365 and Entra ID exports, gitleaks (secrets in repositories and CI logs), zizmor (GitHub Actions workflows), read-only audit log collection from GitHub and GCP |
-| Loose logs | Web server (Apache, nginx, IIS), VPN and firewall (FortiGate, SonicWall, Cisco ASA), Zeek, Suricata, ESXi and syslog files as countable log tables; SigmaHQ web server rules, web shell candidates, ESXi ransomware highlights |
-| Other | bulk_extractor, binwalk, ExifTool, ssdeep, hashdeep, steghide, Hindsight |
-
-\* Detect-It-Easy is supported but not bundled: its `.deb` pulls in ten `libqt5*` packages for a CLI that draws nothing. `run_detect_it_easy` uses it if `diec` is on `$PATH`, and reports it as missing otherwise. Packing is still flagged without it — `triage_binary` checks section entropy, RWX permissions, known packer section names and import-table shape.
-
-Full API reference: [Tool Manifest](https://github.com/calebevans/mulder/blob/main/docs/tool-manifest.md)
-
-## Output
-
-Each investigation produces:
-
-- **Markdown and HTML reports** - executive summary, attack timeline, findings with MITRE ATT&CK mappings, IOC tables, and audit trail ([example HTML reports](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run1/ndlc.report.html))
-- **Per-case SQLite database** - FTS5 full-text search across all indexed evidence
-- **Append-only audit log** - JSONL with case tool-call records and output hashes
-- **Optional exports** - STIX 2.1 IOC bundle, CSV IOC list, and MITRE ATT&CK Navigator layer via `mulder export-iocs` and `mulder export-navigator`
-
-## Documentation
-
-| Document | Description |
-|----------|-------------|
-| [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md) | Installation, providers, CLI reference, Docker configuration |
-| [Architecture](https://github.com/calebevans/mulder/blob/main/docs/architecture.md) | System design, pipeline phases, quality gates, data flow |
-| [Tool Manifest](https://github.com/calebevans/mulder/blob/main/docs/tool-manifest.md) | API reference for all MCP tools |
-| [Adding Tools](https://github.com/calebevans/mulder/blob/main/docs/adding-tools.md) | Contributor guide for adding new forensic tools |
-| [Glossary](https://github.com/calebevans/mulder/blob/main/docs/glossary.md) | Terminology and definitions |
-
-## License
-
-Apache-2.0
+Licensed under [Apache 2.0](https://github.com/calebevans/mulder/blob/main/LICENSE).
