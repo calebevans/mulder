@@ -5,8 +5,7 @@
 <h1 align="center">mulder</h1>
 
 <p align="center">
-  <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/latest"><img src="https://img.shields.io/badge/MCP_Registry-listed-26695A" alt="Listed in the official MCP Registry"></a>
-  <a href="https://pypi.org/project/mulder-dfir/"><img src="https://img.shields.io/pypi/v/mulder-dfir" alt="mulder-dfir on PyPI"></a>
+  <a href="https://pypi.org/project/mulder-dfir/"><img src="https://img.shields.io/pypi/v/mulder-dfir?color=7E3FB2" alt="mulder-dfir on PyPI"></a>
   <a href="https://github.com/calebevans/mulder/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
