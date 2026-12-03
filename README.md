@@ -1,17 +1,28 @@
-# Mulder
+<p align="right">
+  <a href="https://buymeacoffee.com/calebevans"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-black.png" alt="Buy Me a Coffee" height="36"></a>
+</p>
 
-A local Model Context Protocol (MCP) server for **digital forensics and incident response**. Connect your MCP client to inspect evidence with established forensic tools and keep a searchable case database and tool-call audit trail.
+<h1 align="center">mulder</h1>
 
-- Triage Windows event logs for suspicious logons and correlate them with execution artifacts.
-- Inspect packet captures for DNS queries and connections around an incident.
-- Catalog a collection of disk images, memory dumps and logs before deciding what to extract.
+<p align="center">
+  <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/latest"><img src="https://img.shields.io/badge/MCP_Registry-listed-26695A" alt="Listed in the official MCP Registry"></a>
+  <a href="https://pypi.org/project/mulder-dfir/"><img src="https://img.shields.io/pypi/v/mulder-dfir" alt="mulder-dfir on PyPI"></a>
+  <a href="https://github.com/calebevans/mulder/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
+</p>
 
-[![Mulder DFIR on PyPI](https://img.shields.io/pypi/v/mulder-dfir)](https://pypi.org/project/mulder-dfir/)
-[![Mulder license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](https://github.com/calebevans/mulder/blob/main/LICENSE)
+<p align="center">
+  🏆 <strong>1st Place</strong> · <a href="https://www.sans.org/press/announcements/sans-names-the-five-winners-of-find-evil-2026">SANS Institute Find Evil Hackathon 2026</a>
+</p>
+
+**mulder is a local Model Context Protocol (MCP) server for digital forensics and incident response.** Connect your MCP client to examine disk images, memory dumps, packet captures, and event logs. Each case keeps a searchable evidence database and an audit trail of the tools you ran.
+
+- Follow a suspicious Windows logon into the execution artifacts from the same host.
+- Find the DNS queries and connections a machine made around the time of an incident.
+- Catalog a mixed evidence directory, then choose which files to extract.
 
 ## Use as an MCP server
 
-You need an MCP client that can launch a local **stdio** server and a running Docker Engine that supports `bind-recursive=disabled`. The dedicated [Mulder MCP image](https://github.com/calebevans/mulder/pkgs/container/mulder-mcp) is public. Release `1.6.4` supports Linux AMD64 and ARM64, with signed build provenance for the image index. The config below pins that release tag to the index digest in the [published MCP Registry manifest](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/1.6.4).
+You need an MCP client that can launch a local **stdio** server and a running Docker Engine that supports `bind-recursive=disabled`. The dedicated [mulder MCP image](https://github.com/calebevans/mulder/pkgs/container/mulder-mcp) is public. Release `1.6.4` supports Linux AMD64 and ARM64, with signed build provenance for the image index. The config below pins that release tag to the index digest in the [published MCP Registry manifest](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/1.6.4).
 
 ### 1. Prepare evidence and case directories
 
@@ -43,13 +54,13 @@ Replace both example host paths. For clients that use `mcpServers` JSON, add thi
 }
 ```
 
-The image starts the stdio server by default. Keep `-i` so the client can send requests on stdin. A TTY would interfere with the protocol. Mulder starts without model-provider credentials.
+The image starts the stdio server by default. Keep `-i` so the client can send requests on stdin. A TTY would interfere with the protocol. The server starts without model-provider credentials.
 
 ### 3. Scan your first case
 
 With the synthetic capture mounted, ask your client:
 
-> Use Mulder's `scan_evidence` tool with `evidence_path` set to `/evidence` and `case_id` set to `quickstart-demo`. Tell me what it found.
+> Use mulder's `scan_evidence` tool with `evidence_path` set to `/evidence` and `case_id` set to `quickstart-demo`. Tell me what it found.
 
 Expect `status: success`, `smoke.pcap` in the evidence tree, `total_items: 1` and `type_summary: {"network_capture": 1}`. The scan records the file's SHA-256 and creates and activates `quickstart-demo`. Extraction runs when you call an extraction tool. After reconnecting with the same mounts, use `open_case` with `case_id: quickstart-demo` to resume. If a repeat scan returns `case_exists`, open the existing case or choose a fresh ID.
 
@@ -61,7 +72,7 @@ For native stdio with uv and Python 3.11+, configure your client to run `uvx --f
 
 ## Run an autonomous investigation
 
-Mulder also includes an agent that takes an evidence directory through cataloging, extraction, cross-system analysis, alternative narrative and reporting. Quality gates check progress between phases, and findings must reference recorded tool calls. The agent tests alternative explanations before producing Markdown and HTML reports, a searchable SQLite case database and a JSONL audit log. You can export indicators of compromise and ATT&CK Navigator layers.
+The full distribution also includes an agent that takes an evidence directory through cataloging, extraction, cross-system analysis, alternative narrative and reporting. Quality gates check progress between phases, and findings must reference recorded tool calls. The agent tests alternative explanations before producing Markdown and HTML reports, a searchable SQLite case database and a JSONL audit log. You can export indicators of compromise and ATT&CK Navigator layers.
 
 ### Install on SIFT, Debian or Ubuntu
 
@@ -93,7 +104,7 @@ See the [Usage Guide](https://github.com/calebevans/mulder/blob/main/docs/usage-
 
 ## Investigation benchmarks
 
-Mulder scored reports from the v1.5.2 **autonomous agent** against the independent [NIST CFReDS Data Leakage Case](https://cfreds-archive.nist.gov/data_leakage_case/data-leakage-case.html) and its [published answer key](https://cfreds-archive.nist.gov/data_leakage_case/leakage-answers.pdf). The runs used the same evidence, prompts and tools. Across 20 ground-truth items, **full match** means the report stated the exact fact, **detection** includes related evidence, and **false positives** are claims the key contradicts.
+Reports from mulder’s v1.5.2 **autonomous agent** were scored against the independent [NIST CFReDS Data Leakage Case](https://cfreds-archive.nist.gov/data_leakage_case/data-leakage-case.html) and its [published answer key](https://cfreds-archive.nist.gov/data_leakage_case/leakage-answers.pdf). The runs used the same evidence, prompts and tools. Across 20 ground-truth items, **full match** means the report stated the exact fact, **detection** includes related evidence, and **false positives** are claims the key contradicts.
 
 | Model | Full match | Detection | False positives | Runtime per run |
 |-------|-----------:|----------:|----------------:|----------------:|
@@ -103,13 +114,11 @@ Mulder scored reports from the v1.5.2 **autonomous agent** against the independe
 
 Scores are medians with ranges across three runs per model. Claude Opus 4.6 used extended thinking. The two open-weight models used native reasoning on Amazon Bedrock through LiteLLM. Additional tested models were omitted from the table after low scores, incomplete catalogs or unusable reports. These measurements apply to this dataset, agent release and model setup. See the [benchmark records](https://github.com/calebevans/mulder/blob/main/examples/README.md) for all nine runs, logs, reports, scorecards and earlier investigations, or open an [example NIST case report](https://calebevans.github.io/mulder/examples/ndlc-v1.5.2/opus-4.6-run1/ndlc.report.html).
 
-## Documentation and support
+## Documentation
 
 - [Usage guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md) for installation, providers, case briefings and CLI options.
 - [Tool reference](https://github.com/calebevans/mulder/blob/main/docs/tool-manifest.md) for tool inputs and outputs.
 - [Architecture and security model](https://github.com/calebevans/mulder/blob/main/docs/architecture.md) for the pipeline, quality gates and trust boundaries.
 - [Contributing tools](https://github.com/calebevans/mulder/blob/main/docs/adding-tools.md) and [forensics glossary](https://github.com/calebevans/mulder/blob/main/docs/glossary.md).
-
-Mulder took first place in the SANS Institute [Find Evil Hackathon 2026](https://www.sans.org/press/announcements/sans-names-the-five-winners-of-find-evil-2026). You can [support the author, Caleb Evans](https://buymeacoffee.com/calebevans).
 
 Licensed under [Apache 2.0](https://github.com/calebevans/mulder/blob/main/LICENSE).
