@@ -13,11 +13,11 @@
   🏆 <strong>1st Place</strong> · <a href="https://www.sans.org/press/announcements/sans-names-the-five-winners-of-find-evil-2026">SANS Institute Find Evil Hackathon 2026</a>
 </p>
 
-**mulder is a local Model Context Protocol (MCP) server for digital forensics and incident response.** Connect your MCP client to examine disk images, memory dumps, packet captures, and event logs. Each case keeps a searchable evidence database and an audit trail of the tools you ran.
+**mulder is an MCP server for digital forensics and incident response.** Point it at a folder of disk images, memory dumps, packet captures, or event logs. The tools run on your machine. You can reopen a case later to search the results and see which tools ran.
 
-- Follow a suspicious Windows logon into the execution artifacts from the same host.
-- Find the DNS queries and connections a machine made around the time of an incident.
-- Catalog a mixed evidence directory, then choose which files to extract.
+- “What ran on this Windows host after the suspicious logon?”
+- “Which domains did this machine look up just before the alert?”
+- “What’s in this evidence folder, and which files should I look at first?”
 
 ## Use as an MCP server
 
@@ -30,11 +30,11 @@ Use two existing, absolute paths on the Docker daemon host. Keep them separate a
 - **Evidence** mounts at `/evidence`. UID/GID `1000:1000` must be able to traverse the directory and read its files. The mount is read-only and excludes nested filesystems. Mount a nested filesystem directly or stage a copy of the files to examine them.
 - **Cases** mounts at `/home/mulder/.mulder/cases` and persists across container restarts. UID/GID `1000:1000` needs write and traverse access, including access to existing case files and SQLite sidecars. On Linux with ordinary UID mapping, create a new dedicated directory with `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`.
 
-For a reproducible first run, use the [guide's synthetic packet capture](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case). It creates a `smoke.pcap` with one DNS query, plus separate evidence and cases directories. Apply the case directory permissions above as needed.
+Want to try it before opening a real case? The [sample capture walkthrough](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#open-your-first-case) creates the two directories and a file called `smoke.pcap` with a single DNS query. Make sure the container can write to the cases directory.
 
 ### 2. Connect your client
 
-Replace both example host paths. For clients that use `mcpServers` JSON, add this entry. In a client with separate fields, use `docker` as the command and enter the arguments in order.
+Add this to your client's `mcpServers` config and replace `/absolute/evidence` and `/absolute/cases` with your paths. If your client has separate fields, enter `docker` as the command and copy the arguments in order.
 
 ```json
 {
@@ -57,11 +57,11 @@ The image starts the stdio server by default. Keep `-i` so the client can send r
 
 ### 3. Scan your first case
 
-With the synthetic capture mounted, ask your client:
+With the sample capture mounted, try this in your client.
 
-> Use mulder's `scan_evidence` tool with `evidence_path` set to `/evidence` and `case_id` set to `quickstart-demo`. Tell me what it found.
+> Use mulder to scan `/evidence` for a new case called `quickstart-demo`. What did you find?
 
-Expect `status: success`, `smoke.pcap` in the evidence tree, `total_items: 1` and `type_summary: {"network_capture": 1}`. The scan records the file's SHA-256 and creates and activates `quickstart-demo`. Extraction runs when you call an extraction tool. After reconnecting with the same mounts, use `open_case` with `case_id: quickstart-demo` to resume. If a repeat scan returns `case_exists`, open the existing case or choose a fresh ID.
+The client should call `scan_evidence` and find one network capture, `smoke.pcap`. The scan records its SHA-256 and opens the case. To see what's inside the capture, ask the client to extract its DNS queries. When you reconnect with the same mounts, use `open_case` to pick up where you left off. If you get `case_exists`, reopen `quickstart-demo` or pick a new case ID.
 
 ### Evidence access and native setup
 
