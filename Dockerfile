@@ -193,8 +193,15 @@ RUN mkdir -p /opt/hayabusa \
         && ln -s /opt/hayabusa/hayabusa-${HAYABUSA_VERSION}-lin-x64-musl /opt/hayabusa/hayabusa \
         && rm /tmp/hayabusa.zip; \
     else \
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal \
+        curl --proto '=https' --tlsv1.2 -fsSL \
+            https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init \
+            -o /tmp/rustup-init \
+        && printf '%s  %s\n' \
+            '9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282' /tmp/rustup-init \
+            | sha256sum --check --strict \
+        && chmod +x /tmp/rustup-init \
+        && /tmp/rustup-init -y --default-toolchain stable --profile minimal \
+        && rm /tmp/rustup-init \
         && export PATH="/root/.cargo/bin:${PATH}" \
         && git clone --depth 1 --branch v${HAYABUSA_VERSION} \
             --recurse-submodules --shallow-submodules \
@@ -669,7 +676,7 @@ RUN mkdir -p /etc/suricata/rules \
 # Install the runtime packages directly; the metapackage adds development/test
 # files that later compiler purges remove, leaving their bytes in earlier layers.
 RUN --mount=type=bind,source=docker/apt-update.sh,target=/tmp/apt-update.sh \
-    echo "deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/ /" \
+    echo "deb https://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/ /" \
         > /etc/apt/sources.list.d/zeek.list \
     && curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/Release.key" \
         | gpg --dearmor -o /etc/apt/trusted.gpg.d/zeek.gpg \
