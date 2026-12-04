@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import json
 import os
+import secrets
 import select
 import stat
 import subprocess
@@ -17,14 +18,13 @@ from urllib.request import Request, urlopen
 
 CASE_DIR = "/home/mulder/.mulder/cases"
 CASE_ID = "image-smoke"
-TOKEN = "container-smoke-local-token"
 PROTOCOL_VERSION = "2025-06-18"
 Message = dict[str, Any]
 NO_THROTTLE = ["--mem-limit", "0", "--cpu-limit", "0"]
 
 
-def docker(*args: str) -> str:
-    return subprocess.check_output(["docker", *args], text=True, timeout=180).strip()
+def docker(*args: str, env: dict[str, str] | None = None) -> str:
+    return subprocess.check_output(["docker", *args], text=True, timeout=180, env=env).strip()
 
 
 class Client:
@@ -112,6 +112,7 @@ def stdio(
 
 @contextlib.contextmanager
 def http(image: str, command: Sequence[str]) -> Iterator[Client]:
+    token = secrets.token_urlsafe(32)
     container = docker(
         "run",
         "--pull=never",
@@ -119,13 +120,14 @@ def http(image: str, command: Sequence[str]) -> Iterator[Client]:
         "-p",
         "127.0.0.1::8000",
         "-e",
-        f"MULDER_HTTP_TOKEN={TOKEN}",
+        "MULDER_HTTP_TOKEN",
         image,
         *command,
         "--transport",
         "streamable-http",
         "--host",
         "0.0.0.0",
+        env={**os.environ, "MULDER_HTTP_TOKEN": token},
     )
     try:
         address = docker("port", container, "8000/tcp")
@@ -152,7 +154,7 @@ def http(image: str, command: Sequence[str]) -> Iterator[Client]:
             raise AssertionError("Invalid token accepted")
 
         headers = {
-            "Authorization": f"Bearer {TOKEN}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
