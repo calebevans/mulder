@@ -403,7 +403,7 @@ async def test_real_cli_terminates_connected_host(
             if stop_signal == signal.SIGTERM:
                 assert owner.returncode == 1
                 assert b"Investigation INCOMPLETE" in output
-                (report,) = cases.glob("*.partial*.md")
+                (report,) = cases.glob("owner-death.reports/partial-*/owner-death.report.md")
                 assert "interrupted (Ctrl-C or SIGTERM)" in report.read_text()
             else:
                 assert owner.returncode == -signal.SIGKILL

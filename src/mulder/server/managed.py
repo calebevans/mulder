@@ -242,7 +242,9 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
 
             middleware = getattr(mcp, "middleware", None)
             if middleware is None:
-                raise RuntimeError("Managed investigations require MCP Python 2.3 or newer")
+                raise RuntimeError(
+                    "The installed MCP runtime lacks investigation request middleware"
+                )
             middleware.append(authorize)
             app = control.grants.guard(
                 mcp.streamable_http_app(host="127.0.0.1", stateless_http=True, json_response=True)

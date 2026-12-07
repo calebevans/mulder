@@ -409,3 +409,21 @@ for phase, roles in [
         check=True,
         timeout=30,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("loopback_network")
+async def test_startup_timeout_closes_socket_and_reaps_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mulder.orchestrator import managed_mcp
+
+    monkeypatch.setattr(managed_mcp, "START_TIMEOUT", 0.01)
+    owner = ManagedMCP(tmp_path, "startup-timeout", "fixture-run")
+    with pytest.raises(ManagedMCPError, match="startup or discovery"):
+        await owner.start()
+    assert owner.process is not None and owner.process.returncode is not None
+    await owner.close()
+    with pytest.raises(httpx2.ConnectError):
+        await rpc(owner, "", "tools/list")
