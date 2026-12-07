@@ -194,8 +194,9 @@ class AuditLog:
         self._append(entry)
 
     def has_tool_call(self, tool_call_id: str) -> bool:
-        """Return True if ``tool_call_id`` appears in this audit log."""
-        return self.get_tool_call(tool_call_id) is not None
+        """Check this instance's indexed calls without reading the audit file."""
+        with self._lock:
+            return tool_call_id in self._tool_call_ids or tool_call_id in self._peer_tool_calls
 
     def get_tool_call(self, tool_call_id: str) -> dict[str, object] | None:
         """Return the logged entry for ``tool_call_id``, or None if absent."""

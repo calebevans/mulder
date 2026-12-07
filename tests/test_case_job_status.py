@@ -822,7 +822,8 @@ async def test_incomplete_scope_stops_before_analyst(
         return ExecutionResults("plan", [], 0, False)
 
     analyst = AsyncMock()
-    monkeypatch.setattr(runner_module, "_EXTRACTION_WAIT_SECONDS", 0.08)
+    if mode in {"timeout", "budget"}:
+        monkeypatch.setattr(runner_module, "_EXTRACTION_WAIT_SECONDS", 1.0)
     monkeypatch.setattr(
         runner._roles,
         "run_planner",
@@ -847,7 +848,7 @@ async def test_incomplete_scope_stops_before_analyst(
     }
     try:
         with pytest.raises(ExtractionBarrierError, match=expected[mode]):
-            await runner._run_split_phase(EXTRACTION)
+            await asyncio.wait_for(runner._run_split_phase(EXTRACTION), timeout=10)
         analyst.assert_not_awaited()
         assert attempts == 1
     finally:
