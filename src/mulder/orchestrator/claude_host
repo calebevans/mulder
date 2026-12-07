@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$MULDER_MANAGED_PYTHON" -m mulder.orchestrator.managed_host "$@"

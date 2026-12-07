@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -20,6 +21,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
+
+import anyio
 
 from mulder.db import CaseDB
 from mulder.job_status import (
@@ -31,7 +34,7 @@ from mulder.job_status import (
 )
 from mulder.orchestrator.budget import TokenBudget, TokenBudgetReached
 from mulder.orchestrator.display import InvestigationDashboard
-from mulder.orchestrator.errors import FATAL_ERRORS, ExtractionBarrierError
+from mulder.orchestrator.errors import FATAL_ERRORS, ExtractionBarrierError, ManagedMCPError
 from mulder.orchestrator.evidence import EvidenceContext, ServerBridge
 from mulder.orchestrator.fallback import not_completed
 from mulder.orchestrator.gates import (
@@ -43,6 +46,7 @@ from mulder.orchestrator.gates import (
     validate_report,
 )
 from mulder.orchestrator.log_tailer import LogTailer
+from mulder.orchestrator.managed_mcp import ManagedMCP, settle
 from mulder.orchestrator.models import ModelConfig
 from mulder.orchestrator.phases import (
     ALTERNATIVE_NARRATIVE,
@@ -165,9 +169,7 @@ class Orchestrator:
         self.effort = effort
         self.env = env or {}
         self._case_id: str = case_id
-        self._db_dir = resolve_db_dir(db_dir)
-        # Agent sessions spawn their own `mulder serve`; without this the
-        # child server writes the case to the default directory instead.
+        self._db_dir = resolve_db_dir(db_dir).resolve()
         self.env[DB_DIR_ENV_VAR] = str(self._db_dir)
         if self._case_id:
             self.env["MULDER_CASE_ID"] = self._case_id
@@ -249,33 +251,95 @@ class Orchestrator:
         self.report_run_id = uuid4().hex
         if self._case_id:
             self.env[RUN_ID_ENV] = self.report_run_id
-        if (self._db_dir / f"{self._case_id}.db").is_file():
-            try:
-                with CaseDB.open(self._case_id, self._db_dir) as db:
-                    db.record_report_attempt(
-                        self.report_run_id, self.report_run_id, "unattempted", UNATTEMPTED
-                    )
-            except Exception:
-                # Catalog still owns recovery of a database it cannot open.
-                logger.warning("Could not record report run in the existing case", exc_info=True)
+        from mulder.server.app import validate_case_id
 
-        self._start_proxy_if_needed()
-        self._running = True
-        self._log_tailer.start(is_running=lambda: self._running)
-        self.dashboard.start()
-
+        validate_case_id(self._case_id)
+        managed = ManagedMCP(self._db_dir, self._case_id, self.report_run_id)
+        self._session.managed_mcp = managed
         try:
-            result = await self._run_pipeline(result)
+            self._start_proxy_if_needed()
+            await managed.start()
+            if (self._db_dir / f"{self._case_id}.db").is_file():
+                try:
+                    with CaseDB.open(self._case_id, self._db_dir) as db:
+                        db.record_report_attempt(
+                            self.report_run_id, self.report_run_id, "unattempted", UNATTEMPTED
+                        )
+                except Exception:
+                    # Catalog owns recovery of a database it cannot open.
+                    logger.warning(
+                        "Could not record report run in the existing case", exc_info=True
+                    )
+
+            self._running = True
+            self._log_tailer.start(is_running=lambda: self._running)
+            self.dashboard.start()
+            result = await self._run_with_mcp(result, managed)
             if result.budget_stop is not None:
-                # The phase the budget cut short returned no PhaseResult to
-                # add up, so count what every session reported instead.
                 result.total_turns = self._session.turns_run
             return result
         finally:
-            self._running = False
-            self.dashboard.stop()
-            self._stop_proxy()
-            self._server.cleanup()
+            error = sys.exc_info()[1]
+            try:
+                await settle(asyncio.create_task(self._cleanup_mcp(managed)))
+            except Exception:
+                if error is None:
+                    raise
+                logger.exception("Managed MCP cleanup failed")
+            finally:
+                self._session.managed_mcp = None
+                self._running = False
+                self.dashboard.stop()
+                self._stop_proxy()
+                self._server.cleanup()
+
+    async def _run_with_mcp(
+        self, result: InvestigationResult, managed: ManagedMCP
+    ) -> InvestigationResult:
+        cancel = anyio.CancelScope()
+
+        async def pipeline() -> InvestigationResult:
+            with cancel:
+                return await self._run_pipeline(result)
+            raise ManagedMCPError("Investigation was cancelled after losing managed MCP")
+
+        task = asyncio.create_task(pipeline())
+        monitor = asyncio.create_task(managed.failure.wait())
+        try:
+            await asyncio.wait({task, monitor}, return_when=asyncio.FIRST_COMPLETED)
+            managed.check()
+            return task.result()
+        finally:
+            monitor.cancel()
+            if not task.done():
+
+                async def stop_pipeline() -> None:
+                    try:
+                        await managed.fence()
+                    finally:
+                        cancel.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+                await settle(asyncio.create_task(stop_pipeline()))
+
+    async def _cleanup_mcp(self, managed: ManagedMCP) -> None:
+        await managed.close()
+        # A response may have vanished after durable registration. Resolve
+        # membership again once the server and all its writers are gone.
+        deadline = time.monotonic() + 1.0
+        for scope in managed.scopes:
+            if time.monotonic() >= deadline:
+                logger.warning("Timed out reconciling managed extraction scopes")
+                break
+            if not (self._db_dir / f"{self._case_id}.db").is_file():
+                break
+            try:
+                repository, ids = await asyncio.to_thread(
+                    self._seal_extraction_scope, scope, deadline
+                )
+                await asyncio.to_thread(repository.snapshot, ids, deadline=deadline)
+            except (ObservationError, OSError):
+                logger.warning("Could not reconcile extraction scope %s", scope, exc_info=True)
 
     def _start_proxy_if_needed(self) -> None:
         """Start a LiteLLM proxy if any configured model requires one."""
@@ -589,6 +653,8 @@ class Orchestrator:
                     # The account, key and model are shared, so every other
                     # worker would fail the same way: stop them now rather
                     # than after whatever tool call each is waiting on.
+                    if self._session.managed_mcp is not None:
+                        await self._session.managed_mcp.fence()
                     for task in tasks:
                         if task is not asyncio.current_task():
                             task.cancel()

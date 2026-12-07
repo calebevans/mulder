@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 from mulder.job_status import ACTIVE, JobRepository, ObservationError, batch_status
 from mulder.server.app import get_cfg, get_ctx, has_ctx, mcp
 from mulder.server.jobs import fill_case_id, validate_tool_args
+from mulder.server.managed_access import principal, validate_call
+from mulder.server.managed_access import tool_name as normalize_tool_name
 from mulder.server.tool_access import Role, may_dispatch, tool_access
 
 if TYPE_CHECKING:
@@ -79,12 +81,19 @@ def _repository() -> JobRepository | None:
     )
 
 
+def _observation_scopes() -> frozenset[str] | None:
+    caller = principal.get()
+    return caller.observations if caller is not None else None
+
+
 def _statuses(
     store: JobStore, repository: JobRepository | None, ids: list[str], deadline: float
 ) -> dict[str, dict[str, Any]]:
     if repository is not None:
-        members = repository.snapshot(ids, deadline=deadline)
+        members = repository.snapshot(ids, deadline=deadline, allowed_scopes=_observation_scopes())
         return {bid: batch_status(bid, members[bid]) for bid in ids if bid in members}
+    if principal.get() is not None:
+        return {}
     return {bid: status for bid in ids if (status := store.get_batch_status(bid)) is not None}
 
 
@@ -139,6 +148,19 @@ def start_extraction_batch(tasks: list[dict[str, Any]]) -> dict[str, Any]:
 
     from mulder.server.app import _tool_dispatch_sync
 
+    caller = principal.get()
+    if caller is not None:
+        if not caller.scope or not has_ctx():
+            return _observation_error(
+                ObservationError("Extraction requires a producer scope and an open case"),
+                tool_call_id=tc_id,
+            )
+        tasks = [
+            {**task, "tool": normalize_tool_name(task["tool"])}
+            if isinstance(task.get("tool"), str)
+            else task
+            for task in tasks
+        ]
     invalid = [t["tool"] for t in tasks if t["tool"] not in _tool_dispatch_sync]
     if invalid:
         elapsed = (time.monotonic() - t0) * 1000
@@ -180,7 +202,13 @@ def start_extraction_batch(tasks: list[dict[str, Any]]) -> dict[str, Any]:
                 }
             )
             continue
-        args = fill_case_id(_tool_dispatch_sync[tool_name], task.get("args", {}), open_case_id)
+        fn = _tool_dispatch_sync[tool_name]
+        try:
+            args = validate_call(tool_name, fn, **task.get("args", {}))
+        except (TypeError, ValueError) as exc:
+            rejected.append({"tool": tool_name, "error": str(exc)})
+            continue
+        args = fill_case_id(fn, args, open_case_id)
         if open_case_id is not None and args.get("case_id", open_case_id) != open_case_id:
             rejected.append(
                 {"tool": tool_name, "args": args, "error": "case_id must match the open case"}
@@ -267,16 +295,16 @@ def start_extraction_batch(tasks: list[dict[str, Any]]) -> dict[str, Any]:
             cfg = get_cfg()
         except RuntimeError:
             cfg = ServerConfig(db_dir=Path("."))
-        if cfg.run_id and (
-            not cfg.scope or repository is None or open_case_id != cfg.intended_case
-        ):
+        scope = caller.scope if caller is not None else cfg.scope
+        if cfg.run_id and (not scope or repository is None or open_case_id != cfg.intended_case):
             raise ObservationError(
                 "Run-tagged extraction requires its submission scope and intended open case"
             )
         batch = store.submit_batch(
             tasks_to_submit,
             repository=repository,
-            scope=cfg.scope,
+            scope=scope,
+            invocation=caller.invocation if caller is not None else None,
             tool_call_id=tc_id,
         )
     except (ObservationError, OSError) as exc:
@@ -437,11 +465,22 @@ def get_completed_results(
 
     if repository is not None:
         try:
-            with store.shared_result_delivery(repository, batch_id, tool_names) as results:
+            caller = principal.get()
+            with store.shared_result_delivery(
+                repository,
+                batch_id,
+                tool_names,
+                invocation=caller.invocation if caller is not None else None,
+                allowed_scopes=_observation_scopes(),
+            ) as results:
                 return _completed_results_response(tc_id, t0, batch_id, tool_names, results)
         except ObservationError as exc:
             return _observation_error(exc, tool_call_id=tc_id)
-    results = store.get_completed_results(batch_id, tool_names=tool_names, only_new=True)
+    results = (
+        None
+        if principal.get() is not None
+        else store.get_completed_results(batch_id, tool_names=tool_names, only_new=True)
+    )
     return _completed_results_response(tc_id, t0, batch_id, tool_names, results)
 
 
@@ -661,14 +700,21 @@ def wait(
                 if job_id is not None:
                     envelope: dict[str, Any] = {"job_id": job_id, "waited_seconds": elapsed}
                     if repository is not None:
-                        snapshot = repository.snapshot(job_id=job_id, deadline=deadline)
+                        snapshot = repository.snapshot(
+                            job_id=job_id, deadline=deadline, allowed_scopes=_observation_scopes()
+                        )
                         row = next((row for rows in snapshot.values() for row in rows), None)
                         if row is not None:
-                            raw, result = store.get_local_job_result(job_id)
+                            caller = principal.get()
+                            raw, result = store.get_local_job_result(
+                                job_id, caller.invocation if caller is not None else None
+                            )
                             if not raw or row["state"] == "interrupted":
                                 result = json.loads(row["result"] or "null")
                         else:
                             result = None
+                    elif principal.get() is not None:
+                        row, result = None, None
                     else:
                         with store._lock:
                             job = store._jobs.get(job_id)

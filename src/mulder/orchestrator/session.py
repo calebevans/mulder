@@ -12,13 +12,15 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import claude_agent_sdk
 from claude_agent_sdk import ClaudeAgentOptions, query
 from claude_agent_sdk.types import (
     AssistantMessage,
@@ -37,14 +39,19 @@ from mulder.orchestrator.display import InvestigationDashboard
 from mulder.orchestrator.errors import (
     FATAL_ERRORS,
     AuthenticationError,
+    ManagedMCPError,
     ModelNotAvailableError,
     OutOfCreditError,
 )
+from mulder.orchestrator.managed_host import CLI_ENV, OWNER_ENV, PYTHON_ENV
+from mulder.orchestrator.managed_mcp import ManagedMCP
 from mulder.orchestrator.models import ModelConfig
 from mulder.orchestrator.proxy import ModelSettings, is_proxy_model
 from mulder.orchestrator.types import EffortLevel, PhaseResult, extract_json_from_text
 from mulder.patterns import DB_DIR_ENV_VAR
 from mulder.report.provenance import RUN_ID_ENV
+from mulder.server.managed_access import TOOL_PREFIX, tool_name
+from mulder.server.managed_protocol import TOKEN_ENV
 from mulder.server.tool_access import ALL_ROLES, ALLOWED_TOOLS_ENV, get_tools_for_role
 
 logger = logging.getLogger(__name__)
@@ -528,6 +535,7 @@ class SessionExecutor:
         self._env = env
         self._effort = effort
         self._using_proxy = using_proxy
+        self.managed_mcp: ManagedMCP | None = None
         #: Effective limits per proxy-routed model, filled by the orchestrator
         #: from the proxy once it is healthy.
         self._proxy_settings: dict[str, ModelSettings] = {}
@@ -609,7 +617,9 @@ class SessionExecutor:
         mcp_config = Path(self._cwd) / ".mcp.json"
         servers: dict[str, Any] | str = {}
         case_id = self._env.get("MULDER_CASE_ID", "")
-        if mcp_config.is_file() or case_id:
+        if self.managed_mcp is not None:
+            servers = self._configured_servers(mcp_config)
+        elif mcp_config.is_file() or case_id:
             servers = (
                 dict(json.loads(mcp_config.read_text()).get("mcpServers") or {})
                 if mcp_config.is_file()
@@ -661,8 +671,128 @@ class SessionExecutor:
                 **_SESSION_ENV,
             },
             "mcp_servers": servers,
-            "strict_mcp_config": bool(servers),
+            "strict_mcp_config": self.managed_mcp is not None or bool(servers),
         }
+
+    def _configured_servers(self, config: Path) -> dict[str, Any]:
+        """Keep trusted integrations while excluding a second Mulder producer."""
+        try:
+            servers = (
+                dict(json.loads(config.read_text()).get("mcpServers") or {})
+                if (config.is_file())
+                else {}
+            )
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            raise ManagedMCPError(f"Invalid MCP configuration in {config}") from exc
+        servers.pop("mulder", None)  # The canonical entry is run managed.
+        assert self.managed_mcp is not None
+        for alias, entry in servers.items():
+            if not isinstance(entry, dict):
+                raise ManagedMCPError(f"Invalid MCP server entry {alias!r}")
+            command = Path(str(entry.get("command", ""))).name
+            args = entry.get("args") or []
+            words = [str(arg).lower() for arg in args] if isinstance(args, list) else []
+            url = str(entry.get("url", "")).rstrip("/")
+            if (
+                command in {"mulder", "mulder-dfir", "mulder-mcp"}
+                or any(
+                    word in {"mulder.cli", "mulder.server.cli", "mulder.server.managed"}
+                    for word in words
+                )
+                or (
+                    command in {"uvx", "uv", "docker", "podman"}
+                    and any(
+                        re.search(r"(?:^|[=/])mulder(?:-dfir|-mcp)?(?:$|[:@])", word)
+                        for word in words
+                    )
+                )
+                or url == self.managed_mcp.url
+            ):
+                raise ManagedMCPError(f"MCP server {alias!r} duplicates the managed Mulder server")
+        return servers
+
+    def _effective_tools(self, allowed: list[str], blocked: list[str]) -> list[str]:
+        if self.managed_mcp is None:
+            return allowed
+        registered = set(get_tools_for_role(ALL_ROLES))
+        denied = set(blocked)
+        all_mulder_denied = bool(denied.intersection({"mcp__mulder", TOOL_PREFIX + "*"}))
+        return [
+            name
+            for name in allowed
+            if not name.startswith(TOOL_PREFIX)
+            or (name in registered and name not in denied and not all_mulder_denied)
+        ]
+
+    @staticmethod
+    def _own_linux_host(env: dict[str, str]) -> str:
+        """Select the SDK's bundled binary or its established CLI fallbacks."""
+        sdk = Path(claude_agent_sdk.__file__).parent
+        bundled = sdk / "_bundled" / "claude"
+        home = Path.home()
+        candidates = [
+            bundled,
+            Path(shutil.which("claude") or "/usr/local/bin/claude"),
+            home / ".npm-global/bin/claude",
+            Path("/usr/local/bin/claude"),
+            home / ".local/bin/claude",
+            home / "node_modules/.bin/claude",
+            home / ".yarn/bin/claude",
+            home / ".claude/local/claude",
+        ]
+        executable = next((path for path in candidates if path.is_file()), None)
+        if executable is None:
+            raise ManagedMCPError("Claude Code executable was not found")
+        env.update(
+            {
+                CLI_ENV: str(executable.resolve()),
+                OWNER_ENV: str(os.getpid()),
+                PYTHON_ENV: sys.executable,
+            }
+        )
+        return str(Path(__file__).with_name("claude_host"))
+
+    @contextlib.asynccontextmanager
+    async def _invocation(
+        self, prompt: str, allowed: list[str], blocked: list[str], model: str, **options: Any
+    ) -> AsyncIterator[Any]:
+        allowed = self._effective_tools(allowed, blocked)
+        shared = self._shared_options(allowed, blocked, model)
+        managed = self.managed_mcp
+        names = frozenset(tool_name(name) for name in allowed if name.startswith(TOOL_PREFIX))
+        async with contextlib.AsyncExitStack() as stack:
+            if managed is not None:
+                managed.check()
+                env = shared["env"]
+                # The SDK merges in os.environ. Override any inherited value
+                # even when the invocation has no managed server.
+                env[TOKEN_ENV] = ""
+                if sys.platform == "linux":
+                    options["cli_path"] = self._own_linux_host(env)
+                for key in ("NO_PROXY", "no_proxy"):
+                    previous = env.get(key, os.environ.get(key, ""))
+                    env[key] = ",".join(filter(None, [previous, "127.0.0.1", "localhost"]))
+                if names:
+                    credential = await stack.enter_async_context(
+                        managed.grant(names, submission_scope.get())
+                    )
+                    env[TOKEN_ENV] = credential
+                    shared["mcp_servers"]["mulder"] = {
+                        "type": "http",
+                        "url": managed.url,
+                        "headers": {"Authorization": "Bearer ${" + TOKEN_ENV + "}"},
+                    }
+                    callback = options["stderr"]
+                    options["stderr"] = lambda line: callback(
+                        line.replace(credential, "[redacted]")
+                    )
+            stream = query(
+                prompt=prompt, options=ClaudeAgentOptions(model=model, **options, **shared)
+            )
+            try:
+                yield stream
+            finally:
+                await _close_stream(stream)
 
     async def execute(
         self,
@@ -714,18 +844,20 @@ class SessionExecutor:
                 session was not started.
         """
         self._budget.check()
-        options = ClaudeAgentOptions(
+        query_options = dict(
             system_prompt=system_prompt,
-            model=model,
             max_turns=max_turns,
             resume=resume or None,
             effort=None if self._no_thinking else effort or self._effort,
             thinking={"type": "disabled"} if self._no_thinking else None,
             stderr=self._stderr_callback(log_prefix or task_system or model),
             max_buffer_size=_MAX_BUFFER_SIZE_BYTES,
-            **self._shared_options(allowed_tools, disallowed_tools, model),
         )
-        expected_mcp_tools = {t for t in allowed_tools if t.startswith(_MCP_TOOL_PREFIX)}
+        expected_mcp_tools = {
+            t
+            for t in self._effective_tools(allowed_tools, disallowed_tools)
+            if t.startswith(_MCP_TOOL_PREFIX)
+        }
 
         messages: list[str] = []
         collected_tool_names: list[str] = []
@@ -739,7 +871,7 @@ class SessionExecutor:
             model,
             max_turns,
             # Unset means the CLI picks its own default for the model.
-            options.effort or "unset",
+            query_options["effort"] or "unset",
             f", resume={resume}" if resume else "",
         )
 
@@ -767,95 +899,98 @@ class SessionExecutor:
         for connect_attempt in range(1, _MCP_CONNECT_ATTEMPTS + 1):
             mcp_problem = ""
             try:
-                stream = query(prompt=prompt, options=options)
-                async for message in stream:
-                    if isinstance(message, SystemMessage) and message.subtype == "init":
-                        # The CLI runs the first turn even when the MCP server
-                        # failed to connect, so the model would answer with
-                        # built-in tools only. Kill the session before that.
-                        if expected_mcp_tools:
-                            mcp_problem = _missing_mcp_tools(message, expected_mcp_tools)
-                        if mcp_problem:
-                            await stream.aclose()
-                            break
-                        if leaked := builtin_tools(message):
-                            logger.warning(
-                                "Session has %d built-in tool(s) despite tools=[] (model=%s): %s",
-                                len(leaked),
-                                model,
-                                ", ".join(leaked),
+                async with self._invocation(
+                    prompt, allowed_tools, disallowed_tools, model, **query_options
+                ) as stream:
+                    async for message in stream:
+                        if isinstance(message, SystemMessage) and message.subtype == "init":
+                            # The CLI runs the first turn even when the MCP server
+                            # failed to connect, so the model would answer with
+                            # built-in tools only. Kill the session before that.
+                            if expected_mcp_tools:
+                                mcp_problem = _missing_mcp_tools(message, expected_mcp_tools)
+                            if mcp_problem:
+                                break
+                            if leaked := builtin_tools(message):
+                                logger.warning(
+                                    "Session has %d built-in tool(s) despite tools=[] "
+                                    "(model=%s): %s",
+                                    len(leaked),
+                                    model,
+                                    ", ".join(leaked),
+                                )
+
+                        elif isinstance(message, AssistantMessage):
+                            stats = self._process_assistant_message(
+                                message,
+                                log_prefix,
+                                seen_message_ids,
+                                messages,
+                                tool_names_out=collected_tool_names,
+                                task_system=task_system,
                             )
+                            phase_in_tokens += stats.in_tokens
+                            phase_out_tokens += stats.out_tokens
+                            tool_count += stats.tool_calls
+                            thinking_blocks += stats.thinking_blocks
+                            thinking_chars += stats.thinking_chars
+                            if stats.hit_context:
+                                hit_context_limit = True
+                            if stats.msg_id != turn_id:
+                                if turn_id is not None and not turn_has_output:
+                                    self._log_silent_turn(log_prefix)
+                                turn_id, turn_has_output = stats.msg_id, False
+                            turn_has_output = turn_has_output or stats.has_output
 
-                    elif isinstance(message, AssistantMessage):
-                        stats = self._process_assistant_message(
-                            message,
-                            log_prefix,
-                            seen_message_ids,
-                            messages,
-                            tool_names_out=collected_tool_names,
-                            task_system=task_system,
-                        )
-                        phase_in_tokens += stats.in_tokens
-                        phase_out_tokens += stats.out_tokens
-                        tool_count += stats.tool_calls
-                        thinking_blocks += stats.thinking_blocks
-                        thinking_chars += stats.thinking_chars
-                        if stats.hit_context:
-                            hit_context_limit = True
-                        if stats.msg_id != turn_id:
-                            if turn_id is not None and not turn_has_output:
+                        elif isinstance(message, ResultMessage):
+                            if _is_turns_exhausted(message):
+                                hit_turn_limit = True
+                            last_silent = turn_id is not None and not turn_has_output
+                            silent_end = last_silent and not message.is_error
+                            # A resumed session that ends on an error before its
+                            # first tool call never got going (the provider
+                            # rejected the request, or the conversation no longer
+                            # fits).
+                            resume_failed = (
+                                bool(resume)
+                                and not tool_count
+                                and not hit_turn_limit
+                                and (message.is_error or hit_context_limit)
+                            )
+                            if last_silent:
                                 self._log_silent_turn(log_prefix)
-                            turn_id, turn_has_output = stats.msg_id, False
-                        turn_has_output = turn_has_output or stats.has_output
+                            (
+                                turns_used,
+                                session_id,
+                                got_result,
+                                phase_in_tokens,
+                                phase_out_tokens,
+                            ) = self._process_result_message(
+                                message,
+                                model,
+                                tool_count,
+                                turns_used,
+                                phase_in_tokens,
+                                phase_out_tokens,
+                                thinking=(thinking_blocks, thinking_chars),
+                                last_silent=last_silent,
+                                resume=resume,
+                            )
+                            if _is_payment_required(message):
+                                raise OutOfCreditError(
+                                    message.result or "HTTP 402 Payment Required"
+                                )
 
-                    elif isinstance(message, ResultMessage):
-                        if _is_turns_exhausted(message):
-                            hit_turn_limit = True
-                        last_silent = turn_id is not None and not turn_has_output
-                        silent_end = last_silent and not message.is_error
-                        # A resumed session that ends on an error before its
-                        # first tool call never got going (the provider
-                        # rejected the request, or the conversation no longer
-                        # fits).
-                        resume_failed = (
-                            bool(resume)
-                            and not tool_count
-                            and not hit_turn_limit
-                            and (message.is_error or hit_context_limit)
+                        self._extract_batch_ids_from_message(
+                            message, collected_batch_ids, pending_submissions
                         )
-                        if last_silent:
-                            self._log_silent_turn(log_prefix)
-                        (
-                            turns_used,
-                            session_id,
-                            got_result,
-                            phase_in_tokens,
-                            phase_out_tokens,
-                        ) = self._process_result_message(
-                            message,
-                            model,
-                            tool_count,
-                            turns_used,
-                            phase_in_tokens,
-                            phase_out_tokens,
-                            thinking=(thinking_blocks, thinking_chars),
-                            last_silent=last_silent,
-                            resume=resume,
-                        )
-                        if _is_payment_required(message):
-                            raise OutOfCreditError(message.result or "HTTP 402 Payment Required")
-
-                    self._extract_batch_ids_from_message(
-                        message, collected_batch_ids, pending_submissions
-                    )
-                    if (attestations := scope_attestations.get()) is not None:
-                        attestations.update(collected_batch_ids)
+                        if (attestations := scope_attestations.get()) is not None:
+                            attestations.update(collected_batch_ids)
             except KeyboardInterrupt:
                 raise
             except SystemExit:
                 raise
             except FATAL_ERRORS:
-                await _close_stream(stream)
                 raise
             except Exception as exc:
                 exc_msg = str(exc)
@@ -921,6 +1056,10 @@ class SessionExecutor:
                 _MCP_CONNECT_ATTEMPTS,
                 mcp_problem,
             )
+
+        if mcp_problem and self.managed_mcp is not None:
+            self.managed_mcp.check()
+            raise ManagedMCPError(f"Claude could not load its investigation tools: {mcp_problem}")
 
         if not got_result and (phase_in_tokens or phase_out_tokens):
             logger.warning(
@@ -1346,44 +1485,58 @@ class SessionExecutor:
         self._budget.check()
         utility_model = self._model_config.resolve("utility", "planner")
 
-        options = ClaudeAgentOptions(
-            model=utility_model,
-            max_turns=max_turns,
-            effort=None if self._no_thinking else "low",
-            thinking={"type": "disabled"} if self._no_thinking else None,
-            stderr=self._stderr_callback(f"utility: {label}"),
-            **self._shared_options(allowed_tools, [], utility_model),
-        )
-
         collected_text: list[str] = []
+        expected = {
+            name
+            for name in self._effective_tools(allowed_tools, [])
+            if name.startswith(TOOL_PREFIX)
+        }
         try:
-            stream = query(prompt=prompt, options=options)
-            async for message in stream:
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            collected_text.append(block.text)
-                            category = _classify_assistant_error(message, block.text)
-                            if category == "auth":
-                                raise AuthenticationError(
-                                    message=block.text,
-                                    suggestion=_auth_suggestion(),
-                                )
-                            if category == "model":
-                                alt = _extract_alternative_model(block.text)
-                                raise ModelNotAvailableError(
-                                    message=block.text,
-                                    model="",
-                                    alternative=alt,
-                                )
-                            if category == "credit":
-                                raise OutOfCreditError(block.text)
-                elif isinstance(message, ResultMessage):
-                    self._track_utility_tokens(message, label)
-                    if _is_payment_required(message):
-                        raise OutOfCreditError(message.result or "HTTP 402 Payment Required")
+            async with self._invocation(
+                prompt,
+                allowed_tools,
+                [],
+                utility_model,
+                max_turns=max_turns,
+                effort=None if self._no_thinking else "low",
+                thinking={"type": "disabled"} if self._no_thinking else None,
+                stderr=self._stderr_callback(f"utility: {label}"),
+            ) as stream:
+                async for message in stream:
+                    if (
+                        self.managed_mcp is not None
+                        and expected
+                        and isinstance(message, SystemMessage)
+                        and message.subtype == "init"
+                        and (problem := _missing_mcp_tools(message, expected))
+                    ):
+                        raise ManagedMCPError(
+                            f"Claude could not load its investigation tools: {problem}"
+                        )
+                    if isinstance(message, AssistantMessage):
+                        for block in message.content:
+                            if isinstance(block, TextBlock):
+                                collected_text.append(block.text)
+                                category = _classify_assistant_error(message, block.text)
+                                if category == "auth":
+                                    raise AuthenticationError(
+                                        message=block.text,
+                                        suggestion=_auth_suggestion(),
+                                    )
+                                if category == "model":
+                                    alt = _extract_alternative_model(block.text)
+                                    raise ModelNotAvailableError(
+                                        message=block.text,
+                                        model="",
+                                        alternative=alt,
+                                    )
+                                if category == "credit":
+                                    raise OutOfCreditError(block.text)
+                    elif isinstance(message, ResultMessage):
+                        self._track_utility_tokens(message, label)
+                        if _is_payment_required(message):
+                            raise OutOfCreditError(message.result or "HTTP 402 Payment Required")
         except FATAL_ERRORS:
-            await _close_stream(stream)
             raise
         except Exception as exc:
             exc_msg = str(exc)

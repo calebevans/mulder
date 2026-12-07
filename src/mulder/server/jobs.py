@@ -75,6 +75,7 @@ class Batch:
     producer: Producer | None = None
     context: contextvars.Context = field(default_factory=contextvars.copy_context)
     wrappers: int = 0
+    invocation: str | None = None
 
 
 def _extract_error_detail(result: object, fallback: str = "unknown error") -> str:
@@ -169,7 +170,7 @@ class JobStore:
         self._active: set[str] = set()
         self._producer: Producer | None = None
         self._delivery_lock = threading.Lock()
-        self._delivered_shared: dict[tuple[object, str], set[str]] = {}
+        self._delivered_shared: dict[tuple[tuple[Any, ...], str], set[str]] = {}
         self._jobs: dict[str, Job] = {}
         self._batches: dict[str, Batch] = {}
         self._delivered: dict[str, set[str]] = {}
@@ -181,6 +182,7 @@ class JobStore:
         repository: JobRepository | None = None,
         scope: str = "",
         tool_call_id: str = "",
+        invocation: str | None = None,
     ) -> Batch:
         """Commit batch membership before making jobs runnable."""
         batch_id = f"bg_{uuid4().hex}"
@@ -198,6 +200,7 @@ class JobStore:
                 [job.job_id for job in members],
                 repository=repository,
                 producer=self._producer if repository else None,
+                invocation=invocation,
             )
             self._batches[batch_id] = batch
             self._jobs.update((job.job_id, job) for job in members)
@@ -569,10 +572,12 @@ class JobStore:
 
             return results
 
-    def get_local_job_result(self, job_id: str) -> tuple[bool, Any]:
+    def get_local_job_result(self, job_id: str, invocation: str | None = None) -> tuple[bool, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
-            return (True, job.result) if job is not None else (False, None)
+            if job is not None and self._batches[job.batch_id].invocation == invocation:
+                return True, job.result
+            return False, None
 
     def get_shared_results(
         self,
@@ -591,14 +596,20 @@ class JobStore:
         batch_id: str,
         tool_names: list[str] | None = None,
         only_new: bool = True,
+        *,
+        invocation: str | None = None,
+        allowed_scopes: frozenset[str] | None = None,
     ) -> Iterator[list[dict[str, Any]] | None]:
         """Mark rows delivered only after successful response preparation."""
-        rows = repository.snapshot([batch_id]).get(batch_id)
+        rows = repository.snapshot([batch_id], allowed_scopes=allowed_scopes).get(batch_id)
         if rows is None:
             yield None
             return
         with self._delivery_lock:
-            key = ((repository.path, repository.case_id, repository.identity), batch_id)
+            key = (
+                (invocation, repository.path, repository.case_id, repository.identity),
+                batch_id,
+            )
             delivered = self._delivered_shared.setdefault(key, set())
             results = []
             for row in rows:
@@ -617,6 +628,12 @@ class JobStore:
                 )
             yield results
             delivered.update(row["job_id"] for row in results)
+
+    def retire_reader(self, invocation: str) -> None:
+        with self._delivery_lock:
+            for key in list(self._delivered_shared):
+                if key[0][0] == invocation:
+                    del self._delivered_shared[key]
 
     def shutdown(self, wait: bool = False) -> None:
         """Shut down the thread pool."""

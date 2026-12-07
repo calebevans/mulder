@@ -391,6 +391,7 @@ class JobRepository:
         job_id: str | None = None,
         deadline: float | None = None,
         reconcile: bool = True,
+        allowed_scopes: frozenset[str] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         if not batch_ids and job_id is None:
             return {}
@@ -399,6 +400,8 @@ class JobRepository:
         )
         if self.run_id:
             query = query.where(batches.c.run_id == self.run_id)
+        if allowed_scopes is not None:
+            query = query.where(batches.c.scope.in_(allowed_scopes))
         query = query.where(
             jobs.c.job_id == job_id if job_id else batches.c.batch_id.in_(batch_ids)
         )

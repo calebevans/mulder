@@ -51,10 +51,13 @@ class OutOfCreditError(Exception):
     """
 
 
-#: Errors that end the investigation at once: no retry, no continuation, no
-#: further phase.
-FATAL_ERRORS = (AuthenticationError, ModelNotAvailableError, OutOfCreditError)
-
-
 class ExtractionBarrierError(RuntimeError):
     """A submission scope could not be certified complete."""
+
+
+class ManagedMCPError(RuntimeError):
+    """The private investigation endpoint cannot be used safely."""
+
+
+#: Errors that end the investigation at once: no retry, continuation or further phase.
+FATAL_ERRORS = (AuthenticationError, ModelNotAvailableError, OutOfCreditError, ManagedMCPError)

@@ -26,6 +26,7 @@ from mulder.index.correlator import Correlator
 from mulder.job_status import SCOPE_ENV, JobRepository, case_lifecycle
 from mulder.report.provenance import RUN_ID_ENV
 from mulder.server.jobs import JobStore, fill_case_id, validate_tool_args
+from mulder.server.managed_access import validate_call
 from mulder.server.tool_access import EXECUTORS, UNTHROTTLED, may_dispatch, tool_access
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,8 @@ def _wrap_sync_tool(fn: Callable[_P, _R]) -> Callable[_P, Awaitable[_R]]:
     @functools.wraps(fn)
     async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         """Async bridge that throttles then dispatches *fn* in a thread."""
-        call = functools.partial(fn, *args, **kwargs)
+        arguments = validate_call(tool_name, fn, *args, **kwargs)
+        call = functools.partial(fn, *args, **arguments)
         async with _case_in_use():
             if tool_name in UNTHROTTLED:
                 return await anyio.to_thread.run_sync(call)
@@ -117,8 +119,9 @@ def _track_async_tool(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable
     @functools.wraps(fn)
     async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         """Run the async tool while the open case is marked as in use."""
+        arguments = validate_call(fn.__name__, fn, *args, **kwargs)
         async with _case_in_use():
-            return await fn(*args, **kwargs)
+            return await fn(*args, **arguments)
 
     return wrapper
 
@@ -274,6 +277,7 @@ class ServerConfig:
     run_id: str = ""
     scope: str = ""
     intended_case: str | None = None
+    managed: bool = False
 
 
 @dataclass
@@ -297,6 +301,10 @@ def get_cfg() -> ServerConfig:
     if _cfg is None:
         raise RuntimeError("Server not initialised. Call init_server() first.")
     return _cfg
+
+
+def managed_case() -> str | None:
+    return _cfg.intended_case if _cfg is not None and _cfg.managed else None
 
 
 def get_ctx() -> ServerContext:
@@ -391,6 +399,8 @@ def init_server(
     max_workers: int = 8,
     mem_percent_limit: float = 90.0,
     cpu_percent_limit: float = 90.0,
+    *,
+    managed: bool = False,
     **_kwargs: object,
 ) -> None:
     """Initialise server-level config and optionally pre-load a case.
@@ -407,6 +417,7 @@ def init_server(
         run_id=os.environ.get(RUN_ID_ENV, ""),
         scope=os.environ.get(SCOPE_ENV, ""),
         intended_case=case_id or os.environ.get("MULDER_CASE_ID"),
+        managed=managed,
     )
 
     _tool_limiter = anyio.CapacityLimiter(max_workers)
@@ -418,7 +429,7 @@ def init_server(
 
     _seed_psutil()
 
-    if case_id is not None:
+    if case_id is not None and not managed:
         validate_case_id(case_id)
         if (db_dir / f"{case_id}.db").exists():
             load_case(case_id)
@@ -543,12 +554,17 @@ def load_case(case_id: str) -> ServerContext:
     validate_case_id(case_id)
 
     cfg = get_cfg()
+    pin = managed_case()
+    if pin is not None and case_id != pin:
+        raise ValueError("case_id must match the investigation case")
     logger.info("Opening case database for '%s' ...", case_id)
 
     with _ctx_lock:
         old_ctx = _ctx
 
     db_path = cfg.db_dir / f"{case_id}.db"
+    if pin is not None and db_path.is_symlink():
+        raise ValueError("Managed cases require a local database file")
     with case_lifecycle(db_path):
         new_db = CaseDB.open(case_id, cfg.db_dir)
     try:
@@ -680,6 +696,9 @@ def create_case(
     """
     validate_case_id(case_id)
 
+    pin = managed_case()
+    if pin is not None and case_id != pin:
+        raise ValueError("case_id must match the investigation case")
     enforced_id = os.environ.get("MULDER_CASE_ID", "")
     if enforced_id and case_id != enforced_id:
         logger.warning(
@@ -704,6 +723,8 @@ def create_case(
     cfg = get_cfg()
 
     db_file = cfg.db_dir / f"{case_id}.db"
+    if pin is not None and db_file.is_symlink():
+        raise ValueError("Managed cases require a local database file")
     cfg.db_dir.mkdir(parents=True, exist_ok=True)
     with case_lifecycle(db_file):
         db = None
@@ -827,6 +848,10 @@ async def run_parallel(tasks: list[dict[str, Any]]) -> dict[str, Any]:
                 tool_name,
             )
             return f"{tool_name} is not available through run_parallel"
+        try:
+            arguments = validate_call(tool_name, fn, **arguments)
+        except (TypeError, ValueError) as exc:
+            return str(exc)
         arguments = fill_case_id(fn, arguments, open_case_id)
         validated = validate_tool_args(fn, arguments)
         if isinstance(validated, str):

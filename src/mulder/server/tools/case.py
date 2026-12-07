@@ -41,11 +41,13 @@ from mulder.server.app import (
     get_ctx,
     has_ctx,
     load_case,
+    managed_case,
     mcp,
     slugify,
     validate_case_id,
 )
 from mulder.server.helpers import error_response, hash_output, make_tool_call_id
+from mulder.server.managed_access import check_evidence_path
 from mulder.server.tool_access import ALL_ROLES, Role, tool_access
 
 if TYPE_CHECKING:
@@ -342,7 +344,13 @@ def _scan_evidence_inner(ev_path: Path, case_id: str, replace: bool) -> dict[str
     classified = classifier.classify(ev_path)
 
     manifest: list[dict[str, object]] = []
+    pin = managed_case()
     for item in classified:
+        if pin is not None:
+            try:
+                check_evidence_path(item.path, get_cfg().db_dir, pin)
+            except PathPolicyError:
+                continue
         manifest.append(_manifest_entry(item))
 
     type_counts: dict[str, int] = {}
@@ -442,7 +450,14 @@ def list_cases() -> dict[str, object]:
     cfg = get_cfg()
     cases: list[dict[str, object]] = []
 
-    for db_path in sorted(cfg.db_dir.glob("*.db")):
+    paths = (
+        [cfg.db_dir / f"{cfg.intended_case}.db"]
+        if managed_case() is not None
+        else sorted(cfg.db_dir.glob("*.db"))
+    )
+    for db_path in paths:
+        if managed_case() is not None and not db_path.is_file():
+            continue
         cid = db_path.stem
         try:
             from mulder.db import CaseDB
@@ -548,7 +563,13 @@ def open_case(case_id: str) -> dict[str, object]:
         )
 
     try:
-        ctx = load_case(case_id)
+        if managed_case() is not None and has_ctx():
+            ctx = get_ctx()
+            stat = db_path.stat()
+            if ctx.db.file_identity != (stat.st_dev, stat.st_ino):
+                raise RuntimeError("Investigation case database was replaced")
+        else:
+            ctx = load_case(case_id)
     except RuntimeError as exc:
         return error_response(
             tc_id,

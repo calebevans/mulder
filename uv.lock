@@ -1767,7 +1767,7 @@ stix = [
 
 [package.metadata]
 requires-dist = [
-    { name = "claude-agent-sdk", specifier = ">=0.2" },
+    { name = "claude-agent-sdk", specifier = ">=0.2.189" },
     { name = "click", specifier = ">=8.3" },
     { name = "colorama", marker = "extra == 'forensics'", specifier = ">=0.4.4" },
     { name = "detect-secrets", specifier = ">=1.5" },

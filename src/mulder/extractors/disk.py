@@ -18,6 +18,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from mulder.extractors import managed_fuse
 from mulder.patterns import parse_mmls_rows
 
 logger = logging.getLogger(__name__)
@@ -206,6 +207,26 @@ def _run(cmd: list[str], timeout: int) -> bool:
     return proc.returncode == 0
 
 
+def _mount_raw(cmd: list[str], mount_point: Path) -> bool:
+    if managed_fuse.enabled():
+        # xmount 0.7.6 accepts -d and passes it to libfuse, where it implies
+        # foreground. It does not accept libfuse's direct -f flag.
+        return managed_fuse.mount([cmd[0], "-d", *cmd[1:]], mount_point, 120)
+    return _run(cmd, timeout=120)
+
+
+def _mount_filesystem(driver: tuple[str, ...], raw: Path, mount_point: Path) -> bool:
+    args = [str(raw), str(mount_point)]
+    if not managed_fuse.enabled():
+        return _run([*driver, *args], 60)
+    command = (
+        [driver[0], "-o", driver[2] + ",no_detach"]
+        if driver[0] == "ntfs-3g"
+        else [driver[0], "-f", *driver[1:]]
+    )
+    return managed_fuse.mount([*command, *args], mount_point, 60)
+
+
 #: First segment of an EWF (EnCase ``.E01``) or SMART (``.s01``) image, both of
 #: which xmount's ewf input library reads.  EWF2 (``.Ex01``) is deliberately
 #: absent: xmount 0.7.6 rejects it ("not valid EWF files").
@@ -288,7 +309,7 @@ def _mount_image(image_path: Path, mount_point: Path) -> bool:
     if offset_bytes > 0:
         cmd += ["--offset", str(offset_bytes)]
     cmd.append(str(raw_dir))
-    if not _run(cmd, timeout=120):
+    if not _mount_raw(cmd, raw_dir):
         logger.error("xmount failed on %s", image_path)
         shutil.rmtree(raw_dir, ignore_errors=True)
         return False
@@ -296,7 +317,7 @@ def _mount_image(image_path: Path, mount_point: Path) -> bool:
     raw_file = next(raw_dir.glob("*.dd"), None)
     if raw_file is not None:
         for driver in _FUSE_DRIVERS:
-            if shutil.which(driver[0]) and _run([*driver, str(raw_file), str(mount_point)], 60):
+            if shutil.which(driver[0]) and _mount_filesystem(driver, raw_file, mount_point):
                 return True
 
     logger.error("No FUSE filesystem driver could mount %s (offset %d)", image_path, offset_bytes)
@@ -307,24 +328,28 @@ def _mount_image(image_path: Path, mount_point: Path) -> bool:
 
 def _unmount_path(path: Path, lazy: bool = False) -> None:
     """Best-effort unmount.  *lazy* detaches now and lets the daemon exit later."""
-    for cmd in (
-        ["fusermount", "-u", *(["-z"] if lazy else [])],
-        ["umount", *(["-l"] if lazy else [])],
-    ):
-        cmd.append(str(path))
-        try:
-            subprocess.run(cmd, capture_output=True, timeout=30, check=True)
-            return
-        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
-            continue
-    logger.warning("Could not unmount %s", path)
+    try:
+        for cmd in (
+            ["fusermount", "-u", *(["-z"] if lazy else [])],
+            ["umount", *(["-l"] if lazy else [])],
+        ):
+            cmd.append(str(path))
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=30, check=True)
+                return
+            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+                continue
+        logger.warning("Could not unmount %s", path)
+
+    finally:
+        managed_fuse.finish_unmount(path)
 
 
 def _unmount_image(mount_point: Path) -> None:
     """Unmount the filesystem, then the xmount partition file it was read from."""
     _unmount_path(mount_point)
     raw_dir = _raw_dir(mount_point)
-    if raw_dir.exists():
+    if managed_fuse.enabled() or raw_dir.exists():
         # Lazy: the filesystem daemon may still be closing the .dd file, which
         # makes an immediate unmount of the xmount layer fail with EBUSY.
         _unmount_path(raw_dir, lazy=True)

@@ -26,6 +26,7 @@ from mulder.db import CaseDB
 from mulder.orchestrator.errors import (
     FATAL_ERRORS,
     AuthenticationError,
+    ManagedMCPError,
     ModelNotAvailableError,
     OutOfCreditError,
 )
@@ -207,7 +208,12 @@ class TestClassification:
         assert not _is_payment_required(Exception("402"))
 
     def test_fatal_errors_lists_all_three(self) -> None:
-        assert set(FATAL_ERRORS) == {AuthenticationError, ModelNotAvailableError, OutOfCreditError}
+        assert set(FATAL_ERRORS) == {
+            AuthenticationError,
+            ModelNotAvailableError,
+            OutOfCreditError,
+            ManagedMCPError,
+        }
 
 
 class TestSessionRaises:
@@ -474,6 +480,7 @@ class TestPipelineStops:
         assert [p.success for p in result.phases] == [True, False, False]
 
     @pytest.mark.asyncio()
+    @pytest.mark.usefixtures("loopback_network")
     async def test_run_stops_at_the_phase_that_ran_dry(self, tmp_path: Path) -> None:
         """Catalog passes, extraction runs dry: nothing after it is started."""
         CaseDB.create("test-case", "/evidence", tmp_path).close()

@@ -36,7 +36,7 @@ from typing import BinaryIO
 from mulder.extractors.disk import (
     _EWF_FIRST_SEGMENT,
     _ewf_segments,
-    _run,
+    _mount_raw,
     _unmount_path,
 )
 
@@ -168,7 +168,7 @@ def raw_image(image_path: str) -> Iterator[Path]:
         raise OpticalError("xmount not found; cannot read an E01 disc image")
     raw_dir = Path(tempfile.mkdtemp(prefix="mulder_optical_"))
     cmd = ["xmount", "--in", "ewf", *map(str, _ewf_segments(path)), "--out", "raw", str(raw_dir)]
-    if not _run(cmd, timeout=120):
+    if not _mount_raw(cmd, raw_dir):
         shutil.rmtree(raw_dir, ignore_errors=True)
         raise OpticalError(f"xmount could not expose {path.name}")
     try:
