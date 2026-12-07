@@ -52,11 +52,16 @@ async def call(owner: ManagedMCP, token: str, name: str, **args: Any) -> dict[st
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("loopback_network")
 async def test_managed_grants_case_and_job_delivery(tmp_path: Path) -> None:
-    cases = tmp_path / "cases"
     evidence = tmp_path / "evidence"
+    cases = evidence / "cases"
     evidence.mkdir()
+    (evidence / "ordinary.txt").write_text("disposable evidence")
     with CaseDB.create("other", str(evidence), cases):
         pass
+    (evidence / "foreign-link").symlink_to(cases / "other.db")
+    reports = cases / "other.reports"
+    reports.mkdir()
+    (reports / "fixture-only.txt").write_text("another case's report")
     owner = ManagedMCP(cases, "pinned", "fixture-run", cpu_percent_limit=0)
     tools = frozenset(
         {
@@ -64,6 +69,7 @@ async def test_managed_grants_case_and_job_delivery(tmp_path: Path) -> None:
             "scan_evidence",
             "open_case",
             "list_cases",
+            "list_directory",
             "start_extraction_batch",
             "wait",
             "wait_all",
@@ -117,6 +123,19 @@ async def test_managed_grants_case_and_job_delivery(tmp_path: Path) -> None:
             ] == "pinned"
             listed = await call(owner, token, "list_cases")
             assert [row["case_id"] for row in listed["results"]] == ["pinned"]
+            directory = await call(
+                owner, token, "list_directory", path=str(evidence), recursive=True
+            )
+            entries = {item["name"]: item for item in directory["results"]}
+            assert entries == {
+                "cases": {"name": "cases", "type": "directory"},
+                "ordinary.txt": {
+                    "name": "ordinary.txt",
+                    "type": "file",
+                    "size_bytes": 19,
+                    "size_human": "19 B",
+                },
+            }
             mixed = await call(
                 owner,
                 token,

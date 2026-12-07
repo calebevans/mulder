@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,35 +52,59 @@ def validate_call(name: str, fn: Any, /, *args: Any, **kwargs: Any) -> dict[str,
         if parameter in {"path", "directory"} or parameter.endswith(("_path", "_dir", "_paths")):
             for path in value if isinstance(value, list) else [value]:
                 if isinstance(path, str) and path:
-                    check_evidence_path(Path(path), root, case)
+                    check_evidence_path(
+                        Path(path),
+                        root,
+                        case,
+                        list_root=name == "list_directory",
+                    )
     return kwargs
 
 
-def check_evidence_path(path: Path, root: Path, case: str) -> None:
-    """Reject access to shared case storage through generic evidence arguments."""
+def check_evidence_path(path: Path, root: Path, case: str, *, list_root: bool = False) -> None:
+    """Reject access to shared case records through evidence paths."""
     from mulder.path_policy import PathPolicyError
     from mulder.patterns import case_extract_dir
 
-    target = path.expanduser().resolve()
-    if target == root or target == root / "extracted":
-        raise PathPolicyError("Access denied to shared case storage")
-    if target.is_relative_to(root / "extracted") and not target.is_relative_to(
-        case_extract_dir(root, case)
-    ):
-        raise PathPolicyError("Access denied to another case's extractions")
-    if target.parent == root and (
-        ".db" in target.suffixes
-        or target.name.endswith((".db-wal", ".db-shm", ".db-journal"))
-        or target.name in {"mulder.log", "orchestrator.log"}
-        or any(
-            target.name.endswith(suffix)
-            for suffix in (
-                ".audit.jsonl",
-                ".plaso",
-                ".report.md",
-                ".model_usage.json",
-                ".iocs.csv",
+    lexical = Path(os.path.abspath(path.expanduser()))
+    try:
+        resolved = lexical.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise PathPolicyError("Cannot resolve the evidence path") from exc
+
+    # Check both the name to be shown and its target. A symlink with a case
+    # record's name must not expose that name even if its target is ordinary.
+    extracted = root / "extracted"
+    for target in (lexical, resolved):
+        if not target.is_relative_to(root):
+            continue
+        if target == root:
+            if list_root:
+                continue
+            raise PathPolicyError("Access denied to shared case storage")
+        if target.is_relative_to(extracted):
+            if target.is_relative_to(case_extract_dir(root, case)):
+                continue
+            raise PathPolicyError("Access denied to shared case extractions")
+
+        name = target.relative_to(root).parts[0]
+        if (
+            ".db" in Path(name).suffixes
+            or name in {"mulder.log", "orchestrator.log"}
+            or name.endswith(
+                (
+                    ".db-wal",
+                    ".db-shm",
+                    ".db-journal",
+                    ".audit.jsonl",
+                    ".plaso",
+                    ".report.md",
+                    ".report.html",
+                    ".reports",
+                    ".model_usage.json",
+                    ".iocs.csv",
+                    ".investigation.lock",
+                )
             )
-        )
-    ):
-        raise PathPolicyError("Access denied to case records through an evidence path")
+        ):
+            raise PathPolicyError("Access denied to case records through an evidence path")

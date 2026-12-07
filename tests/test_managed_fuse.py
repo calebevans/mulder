@@ -94,7 +94,7 @@ while path.exists():
             (mount / "ready").unlink()
             return subprocess.CompletedProcess(command, 0, b"", b"")
 
-        monkeypatch.setattr(disk.subprocess, "run", unmount)
+        monkeypatch.setattr(subprocess, "run", unmount)
         managed_fuse.drain()
         assert process.returncode == 0
         assert not mounts and not mount.exists()
@@ -127,3 +127,49 @@ def test_mount_readiness_timeout_reaps_unready_helper(
     )
     assert time.monotonic() - begin < 5
     assert len(started) == 1 and started[0].returncode is not None
+
+
+def test_detach_only_matching_owned_mounts_in_reverse_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = tmp_path / "mountinfo"
+    monkeypatch.setattr(managed_fuse, "_MOUNT_INFO", table)
+    raw = tmp_path / "raw with space"
+    filesystem = tmp_path / "fs"
+    sibling = tmp_path / "other-investigation"
+    reused = tmp_path / "reused"
+    stacked = tmp_path / "stacked"
+    rows = [
+        f"100 1 0:50 / {str(raw).replace(' ', chr(92) + '040')} rw - fuse.xmount xmount rw",
+        f"101 1 0:51 / {filesystem} ro - fuse.fuse2fs disk ro",
+        f"102 1 0:52 / {sibling} ro - fuse.fuse2fs sibling ro",
+        f"103 1 0:53 / {reused} ro - fuse.fuse2fs first ro",
+        f"104 1 0:54 / {stacked} ro - fuse.fuse2fs first ro",
+    ]
+    table.write_text("\n".join(rows))
+    owned: dict[Path, str] = {}
+    for path in (raw, filesystem, reused, stacked):
+        identity = managed_fuse.mount_identity(path)
+        assert identity is not None
+        owned[path] = identity
+    rows[3] = rows[3].replace("first", "replacement").replace("0:53", "0:55")
+    rows.append(f"105 104 0:56 / {stacked} ro - fuse.fuse2fs second ro")
+    table.write_text("\n".join(rows))
+    calls: list[Path] = []
+
+    def unmount(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert command[:3] == ["fusermount", "-u", "-z"]
+        target = Path(command[-1])
+        calls.append(target)
+        path_field = str(target).replace(" ", r"\040")
+        rows[:] = [row for row in rows if row.split()[4] != path_field]
+        table.write_text("\n".join(rows))
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", unmount)
+    managed_fuse.detach_owned(owned, time.monotonic() + 1)
+    assert calls == [filesystem, raw]
+    assert managed_fuse.mount_identity(sibling) is not None
+    assert managed_fuse.mount_identity(reused) != owned[reused]
+    assert any(str(stacked) in row for row in rows)

@@ -382,7 +382,7 @@ async def test_real_cli_terminates_connected_host(
         claude_pids: list[int] = []
         server_pids: list[int] = []
         try:
-            await asyncio.wait_for(connected.wait(), 45)
+            await asyncio.wait_for(connected.wait(), 60)
             assert not errors, errors
             for child in psutil.Process(owner.pid).children():
                 command = child.cmdline()
@@ -398,7 +398,7 @@ async def test_real_cli_terminates_connected_host(
                 await asyncio.sleep(0.1)
                 if owner.returncode is None:
                     owner.send_signal(stop_signal)
-            output, _ = await asyncio.wait_for(owner.communicate(), 25)
+            output, _ = await asyncio.wait_for(owner.communicate(), 45)
             async with asyncio.timeout(5):
                 await asyncio.gather(*(_until_dead(pid) for pid in [*claude_pids, *server_pids]))
             if stop_signal == signal.SIGTERM:

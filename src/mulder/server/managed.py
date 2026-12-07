@@ -12,11 +12,13 @@ import signal
 import socket
 import sys
 import threading
+import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from mulder.extractors import managed_fuse
 from mulder.server.managed_access import Principal, principal
 from mulder.server.managed_protocol import DRAIN_TIMEOUT, KILL_GRACE, frame, receive
 
@@ -181,6 +183,15 @@ class Control:
 
     @staticmethod
     def _kill_group() -> None:
+        # If the parent is gone, this watchdog is the last surviving owner.
+        # Detach positively identified mounts before killing the FUSE helpers.
+        try:
+            managed_fuse.detach_owned(managed_fuse.snapshot(), time.monotonic() + KILL_GRACE)
+        finally:
+            Control._terminate_group()
+
+    @staticmethod
+    def _terminate_group() -> None:
         group = os.getpgrp()
         os.killpg(group, signal.SIGTERM)
         # The leader survives SIGTERM during bootstrap and while Uvicorn
@@ -192,7 +203,6 @@ class Control:
 async def serve(listener: socket.socket, control: Control, config: dict[str, Any]) -> None:
     import uvicorn
 
-    from mulder.extractors import managed_fuse
     from mulder.job_status import SCOPE_ENV
     from mulder.patterns import DB_DIR_ENV_VAR
     from mulder.report.provenance import RUN_ID_ENV
@@ -232,7 +242,9 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
             root, case_id=case, managed=True, cpu_percent_limit=config["cpu_percent_limit"]
         )
         store = get_job_store()
-        managed_fuse.enable()
+        managed_fuse.enable(
+            lambda path, identity: control.send(event="mount", path=str(path), identity=identity)
+        )
         try:
             attach_error = None
             if (root / f"{case}.db").exists():

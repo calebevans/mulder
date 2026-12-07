@@ -47,6 +47,7 @@ from mulder.server.app import (
     validate_case_id,
 )
 from mulder.server.helpers import error_response, hash_output, make_tool_call_id
+from mulder.server.managed_access import check_evidence_path
 from mulder.server.tool_access import ALL_ROLES, Role, tool_access
 
 if TYPE_CHECKING:
@@ -343,7 +344,13 @@ def _scan_evidence_inner(ev_path: Path, case_id: str, replace: bool) -> dict[str
     classified = classifier.classify(ev_path)
 
     manifest: list[dict[str, object]] = []
+    pin = managed_case()
     for item in classified:
+        if pin is not None:
+            try:
+                check_evidence_path(item.path, get_cfg().db_dir, pin)
+            except PathPolicyError:
+                continue
         manifest.append(_manifest_entry(item))
 
     type_counts: dict[str, int] = {}

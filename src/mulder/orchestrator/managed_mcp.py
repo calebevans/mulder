@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 import anyio
 
+from mulder.extractors.managed_fuse import detach_owned
 from mulder.orchestrator.errors import ManagedMCPError
 from mulder.server.managed_protocol import (
     DRAIN_TIMEOUT,
@@ -63,6 +65,7 @@ class ManagedMCP:
         self.url = ""
         self.process: subprocess.Popen[bytes] | None = None
         self.scopes: set[str] = set()
+        self._mounts: dict[Path, str] = {}
         self.failure = asyncio.Event()
         self.failure_reason = "Managed MCP server connection was lost"
         self.attach_error: str | None = None
@@ -73,6 +76,7 @@ class ManagedMCP:
         self._cleanup_task: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._stopping = False
+        self._term_sent: float | None = None
 
     def _fail(self, reason: str) -> None:
         if not self.failure.is_set():
@@ -86,6 +90,17 @@ class ManagedMCP:
         try:
             while True:
                 reply = decode(await reader.readline())
+                if reply.get("event") == "mount":
+                    path = reply.get("path")
+                    identity = reply.get("identity")
+                    if (
+                        not isinstance(path, str)
+                        or not Path(path).is_absolute()
+                        or not isinstance(identity, str)
+                    ):
+                        raise ManagedMCPError("Invalid managed MCP mount registration")
+                    self._mounts[Path(path)] = identity
+                    continue
                 if "error" in reply:
                     raise ManagedMCPError(reply["error"])
                 pending = self._pending.get(reply.get("id", "ready"))
@@ -106,7 +121,7 @@ class ManagedMCP:
         while not self._exited():
             await asyncio.sleep(0.05)
         if not self._stopping:
-            self._signal(signal.SIGKILL)
+            self._terminate()
             self._fail("Managed MCP server exited during the investigation")
 
     async def start(self) -> None:
@@ -284,6 +299,11 @@ class ManagedMCP:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(self.process.pid, sig)
 
+    def _terminate(self) -> None:
+        if self._term_sent is None:
+            self._signal(signal.SIGTERM)
+            self._term_sent = time.monotonic()
+
     async def _close(self) -> None:
         deadline = asyncio.get_running_loop().time() + DRAIN_TIMEOUT
         try:
@@ -293,25 +313,38 @@ class ManagedMCP:
             while not self._exited() and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.05)
             if not self._exited():
-                self._signal(signal.SIGTERM)
-                await asyncio.sleep(KILL_GRACE)
+                self._terminate()
         finally:
-            if self.process is not None:
-                # Retain the unreaped leader until group signaling is done.
-                self._signal(signal.SIGKILL)
-                try:
-                    await asyncio.to_thread(self.process.wait, KILL_GRACE)
-                except subprocess.TimeoutExpired as exc:
-                    raise ManagedMCPError("Managed MCP process could not be reaped") from exc
-            tasks = [task for task in (self._reader_task, self._exit_task) if task is not None]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if self._writer is not None:
-                self._writer.close()
-                with contextlib.suppress(Exception):
-                    async with asyncio.timeout(KILL_GRACE):
-                        await self._writer.wait_closed()
+            try:
+                if self.process is not None:
+                    if self._term_sent is not None:
+                        remaining = self._term_sent + KILL_GRACE - time.monotonic()
+                        if remaining > 0:
+                            await asyncio.sleep(remaining)
+                    # Retain the unreaped leader until group signaling is done.
+                    self._signal(signal.SIGKILL)
+                    try:
+                        await asyncio.to_thread(self.process.wait, KILL_GRACE)
+                    except subprocess.TimeoutExpired as exc:
+                        raise ManagedMCPError("Managed MCP process could not be reaped") from exc
+            finally:
+                await self._close_control()
+
+    async def _close_control(self) -> None:
+        if self._reader_task is not None:
+            # Collect registrations in the pipe before checking for
+            # abandoned mounts in the surviving mount namespace.
+            await asyncio.wait({self._reader_task}, timeout=KILL_GRACE)
+        await asyncio.to_thread(detach_owned, self._mounts, time.monotonic() + 1)
+        tasks = [task for task in (self._reader_task, self._exit_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._writer is not None:
+            self._writer.close()
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(KILL_GRACE):
+                    await self._writer.wait_closed()
 
     async def close(self) -> None:
         if self._cleanup_task is None:

@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,13 +27,14 @@ from typing import Any
 from mulder.dirroot import LISTING_EXTRACTOR, dir_root, icat
 from mulder.path_policy import PathPolicyError, resolve_allowed_path
 from mulder.patterns import fls_file_entries, parse_mmls_rows
-from mulder.server.app import get_cfg, get_ctx, mcp
+from mulder.server.app import get_cfg, get_ctx, managed_case, mcp
 from mulder.server.extract_helpers import extract_and_index
 from mulder.server.helpers import (
     hash_output,
     make_tool_call_id,
     readonly_sqlite_uri,
 )
+from mulder.server.managed_access import check_evidence_path
 from mulder.server.tool_access import Role, tool_access
 
 logger = logging.getLogger(__name__)
@@ -55,7 +57,7 @@ def _readonly_authorizer(
     return sqlite3.SQLITE_DENY
 
 
-def _resolve_artifact_path(target: Path) -> Path:
+def _resolve_artifact_path(target: Path, *, list_root: bool = False) -> Path:
     """Resolve *target* within the active evidence or case-storage root."""
     cfg = get_cfg()
     allowed_roots = [Path(cfg.db_dir)]
@@ -64,11 +66,8 @@ def _resolve_artifact_path(target: Path) -> Path:
     if meta and meta.evidence_root:
         allowed_roots.append(Path(meta.evidence_root))
     resolved = resolve_allowed_path(target, allowed_roots)
-    from mulder.server.app import managed_case
-    from mulder.server.managed_access import check_evidence_path
-
     if (case := managed_case()) is not None:
-        check_evidence_path(resolved, cfg.db_dir, case)
+        check_evidence_path(target, cfg.db_dir, case, list_root=list_root)
     return resolved
 
 
@@ -473,6 +472,22 @@ def query_sqlite_from_image(
     }
 
 
+def _managed_directory_items(
+    target: Path, recursive: bool, case: str, root: Path
+) -> Iterator[Path]:
+    """Prune protected subtrees before returning names or inspecting metadata."""
+    directories = [target]
+    while directories:
+        for item in directories.pop().iterdir():
+            try:
+                check_evidence_path(item, root, case, list_root=True)
+            except PathPolicyError:
+                continue
+            yield item
+            if recursive and not item.is_symlink() and item.is_dir():
+                directories.append(item)
+
+
 @mcp.tool()
 @tool_access(Role.CATALOG | Role.EXTRACT_PLANNER | Role.EXTRACT_EXECUTOR)
 def list_directory(
@@ -493,7 +508,7 @@ def list_directory(
     t0 = time.monotonic()
 
     try:
-        target = _resolve_artifact_path(Path(path))
+        target = _resolve_artifact_path(Path(path), list_root=True)
     except PathPolicyError as exc:
         return {
             "tool_call_id": tc_id,
@@ -521,7 +536,10 @@ def list_directory(
         }
 
     entries: list[dict[str, object]] = []
-    items = sorted(target.rglob("*")) if recursive else sorted(target.iterdir())
+    if (case := managed_case()) is None:
+        items = sorted(target.rglob("*")) if recursive else sorted(target.iterdir())
+    else:
+        items = sorted(_managed_directory_items(target, recursive, case, get_cfg().db_dir))
     for item in items:
         try:
             rel = str(item.relative_to(target))
