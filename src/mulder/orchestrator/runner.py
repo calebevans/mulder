@@ -611,6 +611,10 @@ class Orchestrator:
             self.dashboard.log_gate_fail(str(fatal))
             raise fatal
 
+        for task in tasks:
+            if task.cancelled():
+                task.result()  # Propagate child cancellation before any downstream phase.
+
         for i, res in enumerate(results):
             if isinstance(res, TokenBudgetReached):
                 # Not a failure of this group: its systems stay unfinished in
@@ -1044,11 +1048,7 @@ class Orchestrator:
         try:
             try:
                 result = await invoke()
-            except FATAL_ERRORS + (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        self._seal_extraction_scope, scope, time.monotonic() + 0.25
-                    )
+            except FATAL_ERRORS:
                 raise
             except Exception:
                 await self._complete_extraction_scope(scope, attested)
@@ -1060,6 +1060,12 @@ class Orchestrator:
                 result.coverage_gaps.extend(gaps)
                 result.has_failures |= bool(gaps)
             return result
+        except FATAL_ERRORS + (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.to_thread(
+                    self._seal_extraction_scope, scope, time.monotonic() + 0.25
+                )
+            raise
         finally:
             scope_attestations.reset(attestation_token)
             submission_scope.reset(token)

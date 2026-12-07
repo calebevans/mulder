@@ -41,6 +41,24 @@ class TestLoadExisting:
         log2 = AuditLog(log_path)
         assert log2.has_tool_call("tc_persist")
 
+    def test_live_reference_lookup_reads_complete_peer_appends_only(self, tmp_path: Path) -> None:
+        path = tmp_path / "audit.jsonl"
+        writer = AuditLog(path)
+        writer.log_tool_call("tc_present", "search", {}, "sha256:x")
+        observer = AuditLog(path)
+        snapshot = AuditLog(path, capture_snapshot=True)
+
+        with path.open("ab") as stream:
+            stream.write(b'{"type":"tool_call","tool_call_id":"tc_peer"')
+        assert observer.get_tool_call("tc_peer") is None
+        with path.open("ab") as stream:
+            stream.write(b',"tool_name":"search"}\n')
+        entry = observer.get_tool_call("tc_peer")
+        assert entry is not None and entry["tool_name"] == "search"
+        assert observer.has_tool_call("tc_peer")
+        assert snapshot.get_tool_call("tc_peer") is None
+        assert [row["tool_call_id"] for row in snapshot.snapshot_entries] == ["tc_present"]
+
     def test_corrupt_lines_skipped(self, tmp_path: Path) -> None:
         log_path = tmp_path / "audit.jsonl"
         log_path.write_text(

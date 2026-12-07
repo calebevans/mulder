@@ -22,8 +22,9 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
@@ -167,6 +168,7 @@ class JobStore:
         self._closing = False
         self._active: set[str] = set()
         self._producer: Producer | None = None
+        self._delivery_lock = threading.Lock()
         self._delivered_shared: dict[tuple[object, str], set[str]] = {}
         self._jobs: dict[str, Job] = {}
         self._batches: dict[str, Batch] = {}
@@ -579,10 +581,23 @@ class JobStore:
         tool_names: list[str] | None = None,
         only_new: bool = True,
     ) -> list[dict[str, Any]] | None:
+        with self.shared_result_delivery(repository, batch_id, tool_names, only_new) as results:
+            return results
+
+    @contextmanager
+    def shared_result_delivery(
+        self,
+        repository: JobRepository,
+        batch_id: str,
+        tool_names: list[str] | None = None,
+        only_new: bool = True,
+    ) -> Iterator[list[dict[str, Any]] | None]:
+        """Mark rows delivered only after successful response preparation."""
         rows = repository.snapshot([batch_id]).get(batch_id)
         if rows is None:
-            return None
-        with self._lock:
+            yield None
+            return
+        with self._delivery_lock:
             key = ((repository.path, repository.case_id, repository.identity), batch_id)
             delivered = self._delivered_shared.setdefault(key, set())
             results = []
@@ -600,8 +615,8 @@ class JobStore:
                         "elapsed_ms": round((row["finished_at"] - row["started_at"]) * 1000),
                     }
                 )
+            yield results
             delivered.update(row["job_id"] for row in results)
-            return results
 
     def shutdown(self, wait: bool = False) -> None:
         """Shut down the thread pool."""

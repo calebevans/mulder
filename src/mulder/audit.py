@@ -49,6 +49,10 @@ class AuditLog:
         self._lock = threading.Lock()
         self._tool_call_ids: set[str] = set()
         self._tool_calls: dict[str, dict[str, object]] = {}
+        self._peer_tool_calls: dict[str, dict[str, object]] = {}
+        self._live_lookup = not capture_snapshot
+        self._lookup_offset = 0
+        self._lookup_inode: tuple[int, int] | None = None
         self._finding_entries: dict[str, dict[str, object]] = {}
         self._total_tool_calls: int = 0
         self._total_findings: int = 0
@@ -72,7 +76,11 @@ class AuditLog:
         parse_errors = 0
         digest = hashlib.sha256()
         with stream as fh:
+            stat = os.fstat(fh.fileno())
+            self._lookup_inode = stat.st_dev, stat.st_ino
             for raw_line in fh:
+                if raw_line.endswith(b"\n"):
+                    self._lookup_offset += len(raw_line)
                 line = raw_line.strip()
                 entry = None
                 try:
@@ -187,17 +195,49 @@ class AuditLog:
 
     def has_tool_call(self, tool_call_id: str) -> bool:
         """Return True if ``tool_call_id`` appears in this audit log."""
-        return tool_call_id in self._tool_call_ids
+        return self.get_tool_call(tool_call_id) is not None
 
     def get_tool_call(self, tool_call_id: str) -> dict[str, object] | None:
         """Return the logged entry for ``tool_call_id``, or None if absent."""
-        entry = self._tool_calls.get(tool_call_id)
-        return dict(entry) if entry is not None else None
+        with self._lock:
+            entry = self._tool_calls.get(tool_call_id) or self._peer_tool_calls.get(tool_call_id)
+            if entry is None and self._live_lookup:
+                self._load_peer_calls()
+                entry = self._peer_tool_calls.get(tool_call_id)
+            return dict(entry) if entry is not None else None
+
+    def _load_peer_calls(self) -> None:
+        """Read completed appends from other servers without changing report snapshots."""
+        try:
+            stream = self._log_path.open("rb")
+        except FileNotFoundError:
+            return
+        with stream as fh:
+            stat = os.fstat(fh.fileno())
+            inode = stat.st_dev, stat.st_ino
+            if self._lookup_inode not in (None, inode) or stat.st_size < self._lookup_offset:
+                return
+            self._lookup_inode = inode
+            fh.seek(self._lookup_offset)
+            for raw_line in fh:
+                if not raw_line.endswith(b"\n"):
+                    # The writer may still be appending this line.
+                    break
+                self._lookup_offset += len(raw_line)
+                try:
+                    entry = json.loads(raw_line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(entry, dict) and entry.get("type") == "tool_call":
+                    ref = entry.get("tool_call_id")
+                    if isinstance(ref, str) and ref not in self._tool_calls:
+                        self._peer_tool_calls[ref] = entry
 
     @property
     def tool_call_ids(self) -> set[str]:
         """All tool call IDs indexed from the log (copy of the internal set)."""
-        return set(self._tool_call_ids)
+        with self._lock:
+            return self._tool_call_ids | self._peer_tool_calls.keys()
 
     def tool_call_entries(self) -> list[dict[str, object]]:
         """Snapshot of the indexed ``tool_call`` entries, ``params`` included."""
@@ -268,7 +308,7 @@ class AuditLog:
         source_names: set[str] = set()
 
         for ref in evidence_refs:
-            tc = self._tool_calls.get(ref)
+            tc = self.get_tool_call(ref)
             if tc is None:
                 continue
             tcid_o = tc.get("tool_call_id", "")

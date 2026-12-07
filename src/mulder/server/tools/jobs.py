@@ -432,14 +432,26 @@ def get_completed_results(
     store = _get_job_store()
     try:
         repository = _repository()
-        results = (
-            store.get_shared_results(repository, batch_id, tool_names)
-            if repository is not None
-            else store.get_completed_results(batch_id, tool_names=tool_names, only_new=True)
-        )
     except (ObservationError, OSError) as exc:
         return _observation_error(exc, tool_call_id=tc_id)
 
+    if repository is not None:
+        try:
+            with store.shared_result_delivery(repository, batch_id, tool_names) as results:
+                return _completed_results_response(tc_id, t0, batch_id, tool_names, results)
+        except ObservationError as exc:
+            return _observation_error(exc, tool_call_id=tc_id)
+    results = store.get_completed_results(batch_id, tool_names=tool_names, only_new=True)
+    return _completed_results_response(tc_id, t0, batch_id, tool_names, results)
+
+
+def _completed_results_response(
+    tc_id: str,
+    t0: float,
+    batch_id: str,
+    tool_names: list[str] | None,
+    results: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
     elapsed = (time.monotonic() - t0) * 1000
 
     if results is None:
@@ -503,7 +515,7 @@ def get_completed_results(
             summary["result"] = res
         summaries.append(summary)
 
-    try:
+    if has_ctx():
         ctx = get_ctx()
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
@@ -513,7 +525,7 @@ def get_completed_results(
             duration_ms=elapsed,
             sub_calls=sub_call_ids,
         )
-    except RuntimeError:
+    else:
         logger.warning("Audit skipped: no active case context for get_completed_results")
 
     return {
