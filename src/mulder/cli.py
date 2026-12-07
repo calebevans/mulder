@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import signal
@@ -410,7 +411,8 @@ def investigate(
     def run_pipeline() -> InvestigationResult:
         """Run the investigation; if it dies, leave a partial report first."""
         try:
-            return asyncio.run(run_owned())
+            with contextlib.closing(run_owned()) as invocation:
+                return asyncio.run(invocation)
         except BaseException as exc:
             _leave_partial_report(orchestrator, case_id, log_dir, exc)
             raise

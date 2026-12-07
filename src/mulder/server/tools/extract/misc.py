@@ -17,6 +17,7 @@ from pathlib import Path
 
 from mulder.assets.paths import asset_candidates, asset_search_summary, register_cache_clear
 from mulder.dirroot import icat, not_collected
+from mulder.extractors import managed_fuse
 from mulder.server.app import mcp
 from mulder.server.extract_helpers import extract_and_index, mount_disk_image
 from mulder.server.helpers import (
@@ -1363,36 +1364,45 @@ def _run_dislocker_decrypt_mode(
     elif password:
         cmd.append("-u")
         stdin_input = password + "\n"
-    cmd.extend(["--", image_path, mount_point])
+    if managed_fuse.enabled():
+        # The volume path comes first after --. The remaining options are
+        # passed to libfuse, which keeps this helper attached with -f.
+        cmd.extend(["--", image_path, "-f", mount_point])
+        if not managed_fuse.mount(cmd, Path(mount_point), TOOL_TIMEOUT, input_text=stdin_input):
+            with contextlib.suppress(OSError):
+                Path(mount_point).rmdir()
+            return error_response(tc_id, "run_dislocker", params, "dislocker-fuse could not mount")
+    else:
+        cmd.extend(["--", image_path, mount_point])
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=stdin_input,
-            capture_output=True,
-            text=True,
-            timeout=TOOL_TIMEOUT,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return error_response(
-            tc_id,
-            "run_dislocker",
-            params,
-            "dislocker-fuse timed out",
-            error_type="timeout",
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_input,
+                capture_output=True,
+                text=True,
+                timeout=TOOL_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return error_response(
+                tc_id,
+                "run_dislocker",
+                params,
+                "dislocker-fuse timed out",
+                error_type="timeout",
+            )
 
-    if proc.returncode != 0:
-        return error_response(
-            tc_id,
-            "run_dislocker",
-            params,
-            f"dislocker-fuse failed: {proc.stderr.strip()[:_PREVIEW_CHAR_LIMIT]}",
-        )
+        if proc.returncode != 0:
+            return error_response(
+                tc_id,
+                "run_dislocker",
+                params,
+                f"dislocker-fuse failed: {proc.stderr.strip()[:_PREVIEW_CHAR_LIMIT]}",
+            )
 
-    with _dislocker_lock:
-        _dislocker_mounts[image_path] = mount_point
+        with _dislocker_lock:
+            _dislocker_mounts[image_path] = mount_point
 
     result_text = (
         f"BitLocker volume decrypted and mounted at: {mount_point}\n"

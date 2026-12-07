@@ -192,6 +192,7 @@ class Control:
 async def serve(listener: socket.socket, control: Control, config: dict[str, Any]) -> None:
     import uvicorn
 
+    from mulder.extractors import managed_fuse
     from mulder.job_status import SCOPE_ENV
     from mulder.patterns import DB_DIR_ENV_VAR
     from mulder.report.provenance import RUN_ID_ENV
@@ -231,6 +232,7 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
             root, case_id=case, managed=True, cpu_percent_limit=config["cpu_percent_limit"]
         )
         store = get_job_store()
+        managed_fuse.enable()
         try:
             attach_error = None
             if (root / f"{case}.db").exists():
@@ -275,7 +277,10 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
                 raise RuntimeError("Managed MCP web server did not start")
         finally:
             await asyncio.to_thread(store.shutdown, wait=True)
-            _close_current_ctx()
+            try:
+                await asyncio.to_thread(managed_fuse.drain)
+            finally:
+                _close_current_ctx()
     finally:
         os.close(lock_fd)
 

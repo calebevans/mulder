@@ -883,6 +883,8 @@ IOC export (STIX 2.1, CSV) and ATT&CK Navigator layer generation are separate CL
 
 For a running investigation container, use `docker stop --time 45 <container>` to allow time for SDK subprocess cleanup, job reconciliation, and the partial export. Docker's default grace period can expire during that sequence. Allow more time when rendering a large case.
 
+Managed FUSE helpers run in the tool server's process group. A mounted view remains usable until its normal unmount or the end of the investigation. A forced stop can leave a disconnected mount in the mount namespace.
+
 It renders through `write_case_report` (`report/case_report.py`), the function behind `mulder report`, with no gates. It passes an `incomplete` notice that both templates show as a banner: the phase the run stopped in, why, and the phases and systems not completed. The orchestrator records those as it goes (`Orchestrator.result`, `current_phase`, `systems_done`). After a failed gate the reason also quotes the last session's query error, if it had one (`SessionExecutor.last_query_error`), because a gate names only the symptom of a rejected request.
 
 The report gate and fallback verify the same durable success record. The case
