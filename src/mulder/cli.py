@@ -34,10 +34,6 @@ if TYPE_CHECKING:  # heavy imports stay inside the command bodies
     from mulder.orchestrator.types import InvestigationResult
     from mulder.report.case_report import WrittenReport
 
-#: The default ``.mcp.json`` shipped as package data, copied into a fresh
-#: workspace on first run so a ``pipx``/``uv tool`` install works out of the box.
-DEFAULT_MCP_CONFIG = Path(__file__).resolve().parent / "data" / "mcp.json"
-
 #: Choices for ``--effort`` and ``--executor-effort``, lowest first.
 _EFFORT_LEVELS: tuple[str, ...] = get_args(EffortLevel)
 
@@ -312,18 +308,6 @@ def investigate(
     # agent sessions are handed a literal "~/.mulder/workspace" string.
     cwd = str(cwd_path)
 
-    mcp_config_file = cwd_path / ".mcp.json"
-    if not mcp_config_file.exists():
-        try:
-            mcp_config_file.write_text(
-                DEFAULT_MCP_CONFIG.read_text(encoding="utf-8"), encoding="utf-8"
-            )
-        except OSError as exc:
-            raise click.ClickException(
-                f"Cannot write MCP configuration to {mcp_config_file}: {exc}"
-            ) from exc
-        click.echo(f"Created default MCP configuration at {mcp_config_file}", err=True)
-
     log_dir = resolve_db_dir(db_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "orchestrator.log"
@@ -386,18 +370,44 @@ def investigate(
     from mulder.orchestrator.errors import (
         AuthenticationError,
         ExtractionBarrierError,
+        ManagedMCPError,
         ModelNotAvailableError,
         OutOfCreditError,
     )
 
-    # ``docker stop`` and runner timeouts send SIGTERM. End the way Ctrl-C
-    # does, so sessions are closed and the partial report is still written.
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    async def run_owned() -> InvestigationResult:
+        # Repeated signals must allow the first cancellation to drain and reap
+        # the endpoint before the synchronous wrapper renders partial output.
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        assert task is not None
+        interrupted = False
+        signals = (signal.SIGINT, signal.SIGTERM)
+        previous = {sig: signal.getsignal(sig) for sig in signals}
+
+        def stop() -> None:
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                task.cancel()
+
+        for sig in signals:
+            loop.add_signal_handler(sig, stop)
+        try:
+            return await orchestrator.run()
+        except asyncio.CancelledError:
+            if interrupted:
+                raise KeyboardInterrupt from None
+            raise
+        finally:
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+                signal.signal(sig, previous[sig])
 
     def run_pipeline() -> InvestigationResult:
         """Run the investigation; if it dies, leave a partial report first."""
         try:
-            return asyncio.run(orchestrator.run())
+            return asyncio.run(run_owned())
         except BaseException as exc:
             _leave_partial_report(orchestrator, case_id, log_dir, exc)
             raise
@@ -434,6 +444,9 @@ def investigate(
                 err=True,
             )
         raise SystemExit(2) from None
+    except ManagedMCPError as exc:
+        click.echo(f"\nInvestigation stopped: {exc}", err=True)
+        raise SystemExit(1) from None
     except ExtractionBarrierError as exc:
         click.echo(f"\nInvestigation stopped before analysis handoff: {exc}", err=True)
         raise SystemExit(1) from None

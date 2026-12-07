@@ -207,7 +207,7 @@ A native install uses two directories under `~/.mulder`, both overridable:
 
 | Directory | Default | Override | Contents |
 |-----------|---------|----------|----------|
-| Workspace | `~/.mulder/workspace` | `--cwd`, `MULDER_CWD` | Scratch working directory for agent sessions. Mulder writes a default `.mcp.json` here on first run. |
+| Workspace | `~/.mulder/workspace` | `--cwd`, `MULDER_CWD` | Scratch working directory for agent sessions. An existing `.mcp.json` can configure additional trusted integrations. |
 | Cases | `~/.mulder/cases` | `--db-dir`, `MULDER_DB_DIR` | Case databases, audit logs, and reports |
 
 The container sets `MULDER_CWD=/mulder-investigation`, so its workspace is unchanged from earlier releases.
@@ -1036,7 +1036,7 @@ Runs a full multi-phase forensic investigation.
 | `--wrapup` / `--no-wrapup` | on | At a turn limit, resume the session where it stopped, with its conversation intact, instead of replacing it. `--no-wrapup` restarts cold. Also settable via `MULDER_WRAPUP=0` (the flag wins). See [When a Session Runs Out of Turns](#when-a-session-runs-out-of-turns) |
 | `--max-tokens` | None | Token budget for the whole run: input, output, cache-write and cache-read tokens of every session and model. Unset means no limit. Also settable via `MULDER_MAX_TOKENS` (the flag wins). See [Limiting Token Use](#limiting-token-use) |
 | `--db-dir` | `MULDER_DB_DIR` or `~/.mulder/cases` | Case database directory |
-| `--cwd` | `~/.mulder/workspace` | Working directory for agent sessions. Also settable via `MULDER_CWD`; the container sets it to `/mulder-investigation`. Created on first use, along with a default `.mcp.json` |
+| `--cwd` | `~/.mulder/workspace` | Working directory for agent sessions. Also settable via `MULDER_CWD`; the container sets it to `/mulder-investigation`. Created on first use |
 | `--proxy-config` | None | LiteLLM config YAML for custom model routing |
 | `--show-cli-stderr` | off | Stream agent CLI diagnostics to the dashboard and `orchestrator.log` |
 
@@ -1101,7 +1101,9 @@ interrupted download is simply redone on the next run.
 mulder serve [OPTIONS]
 ```
 
-Starts the MCP server standalone. The bundled orchestrator also launches it using stdio. An explicit `--db-dir` overrides `MULDER_DB_DIR`.
+Each `mulder investigate` run starts one authenticated MCP server on a private loopback port. Its agents share the case and extraction worker pool. Each tool-using query, including a resumed query, receives its own tool and job permissions. Two investigations can run concurrently for different cases, including in one case directory. Starting a second investigation for the same case fails while the first still owns it. Docker investigations use the same container's loopback without publishing a port. The investigation requires a local Claude host and POSIX process ownership. On Linux, the tool server fences requests and bounds shutdown after the investigation process dies, and the Claude host is tied to its parent. Hard termination of both processes, a host crash, and uninterruptible native I/O can prevent graceful shutdown. The next case observation can recover abandoned job status.
+
+Starts the MCP server standalone. An explicit `--db-dir` overrides `MULDER_DB_DIR`.
 
 For native Streamable HTTP on loopback, run `mulder serve --transport streamable-http` and connect to `http://127.0.0.1:8000/mcp`. If you set a nonempty `MULDER_HTTP_TOKEN` in the server environment, configure the client to send `Authorization: Bearer <token>` on every HTTP request. Without a token, the server warns and any reachable client can call the tools. Clients of the same server process share its active case. Plain HTTP carries the token and traffic without transport encryption. Binding to a non-loopback address with `--host` disables the SDK's default DNS-rebinding protection.
 

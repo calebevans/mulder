@@ -1767,7 +1767,7 @@ stix = [
 
 [package.metadata]
 requires-dist = [
-    { name = "claude-agent-sdk", specifier = ">=0.2" },
+    { name = "claude-agent-sdk", specifier = ">=0.2.189" },
     { name = "click", specifier = ">=8.3" },
     { name = "colorama", marker = "extra == 'forensics'", specifier = ">=0.4.4" },
     { name = "detect-secrets", specifier = ">=1.5" },
@@ -1776,7 +1776,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "lxml", marker = "extra == 'forensics'", specifier = ">=4.6" },
     { name = "markdown", specifier = ">=3.6" },
-    { name = "mcp", specifier = ">=2.0" },
+    { name = "mcp", specifier = ">=2.3" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "oletools", specifier = ">=0.60" },
     { name = "orjson", marker = "extra == 'forensics'", specifier = ">=3.9.15" },

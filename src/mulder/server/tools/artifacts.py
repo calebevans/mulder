@@ -63,7 +63,13 @@ def _resolve_artifact_path(target: Path) -> Path:
     meta = ctx.db.get_case_metadata()
     if meta and meta.evidence_root:
         allowed_roots.append(Path(meta.evidence_root))
-    return resolve_allowed_path(target, allowed_roots)
+    resolved = resolve_allowed_path(target, allowed_roots)
+    from mulder.server.app import managed_case
+    from mulder.server.managed_access import check_evidence_path
+
+    if (case := managed_case()) is not None:
+        check_evidence_path(resolved, cfg.db_dir, case)
+    return resolved
 
 
 _TOOL_TIMEOUT = 120

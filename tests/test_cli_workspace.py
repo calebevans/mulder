@@ -2,13 +2,11 @@
 
 A ``pipx install mulder-dfir`` box has no ``/mulder-investigation`` and never
 will, so the working directory defaults to ``~/.mulder/workspace`` (overridable
-with ``--cwd`` / ``MULDER_CWD``) and mulder materialises the packaged
-``.mcp.json`` into it on first run instead of hard-erroring.
+with ``--cwd`` / ``MULDER_CWD``) and the investigation configures its private endpoint per query.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -41,16 +39,13 @@ def _invoke(
 
 
 class TestWorkspaceBootstrap:
-    def test_investigate_materialises_mcp_config(self, tmp_path: Path) -> None:
+    def test_investigate_does_not_create_mcp_config(self, tmp_path: Path) -> None:
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         result, _ = _invoke(["--cwd", str(workspace)], tmp_path / "db")
 
         assert result.exit_code == 0
-        config_file = workspace / ".mcp.json"
-        assert config_file.exists()
-        config = json.loads(config_file.read_text(encoding="utf-8"))
-        assert config["mcpServers"]["mulder"]["command"] == "mulder"
+        assert not (workspace / ".mcp.json").exists()
 
     def test_investigate_does_not_overwrite_existing_mcp_config(self, tmp_path: Path) -> None:
         workspace = tmp_path / "workspace"
@@ -77,7 +72,8 @@ class TestWorkspaceResolution:
         resolved = orchestrator_cls.call_args.kwargs["cwd"]
         assert "~" not in resolved
         assert resolved == str(Path(DEFAULT_WORKSPACE_DIR).expanduser())
-        assert Path(resolved, ".mcp.json").exists()
+        assert Path(resolved).is_dir()
+        assert not Path(resolved, ".mcp.json").exists()
 
 
 @pytest.mark.parametrize("show_stderr", [False, True])

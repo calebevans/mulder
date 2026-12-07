@@ -95,6 +95,12 @@ def may_dispatch(tool_name: str) -> bool:
     ``MULDER_ALLOWED_TOOLS``; when it is unset (a standalone ``mulder serve``)
     nothing is restricted.
     """
+    from mulder.server.app import managed_case
+    from mulder.server.managed_access import principal
+
+    if managed_case() is not None:
+        caller = principal.get()
+        return caller is not None and tool_name in caller.tools
     raw = os.environ.get(ALLOWED_TOOLS_ENV)
     if raw is None:
         return True

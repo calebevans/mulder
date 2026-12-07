@@ -573,6 +573,7 @@ def _costs(**override: int) -> dict[str, int]:
     return {**dict.fromkeys(roles, 500), "catalog": 1_000, "report": 1_000, **override}
 
 
+@pytest.mark.usefixtures("loopback_network")
 class TestPipeline:
     @pytest.mark.asyncio()
     async def test_without_a_budget_every_phase_runs_as_before(self, tmp_path: Path) -> None:

@@ -474,6 +474,7 @@ class TestPipelineStops:
         assert [p.success for p in result.phases] == [True, False, False]
 
     @pytest.mark.asyncio()
+    @pytest.mark.usefixtures("loopback_network")
     async def test_run_stops_at_the_phase_that_ran_dry(self, tmp_path: Path) -> None:
         """Catalog passes, extraction runs dry: nothing after it is started."""
         CaseDB.create("test-case", "/evidence", tmp_path).close()

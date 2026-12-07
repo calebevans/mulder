@@ -20,6 +20,7 @@ The two sets of names are disjoint, so nothing here shadows anything.
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import sys
 import threading
@@ -41,6 +42,8 @@ from mulder.models import Finding
 from mulder.orchestrator.gates import reset_gate_failure_counters
 from mulder.server.app import ServerConfig, ServerContext, _tool_dispatch_sync
 from mulder.server.tools.netflow import core, tools
+
+_SOCKET_CONNECT = socket.socket.connect
 
 
 def _install_sdk_stub() -> None:
@@ -113,6 +116,22 @@ def _no_network(_hermetic_asset_root: None) -> Generator[None]:
     mp.setattr(httpx.AsyncClient, "send", _blocked)
     yield
     mp.undo()
+
+
+@pytest.fixture
+def loopback_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Permit IPv4 loopback for managed MCP integration tests only."""
+
+    def connect(sock: socket.socket, address: object) -> None:
+        if (
+            sock.family != socket.AF_INET
+            or not isinstance(address, tuple)
+            or address[0] != "127.0.0.1"
+        ):
+            raise AssertionError("test attempted non-loopback network I/O")
+        _SOCKET_CONNECT(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
 
 
 @pytest.fixture()
