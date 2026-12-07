@@ -106,10 +106,10 @@ class TestOpenExistingCase:
 
         before = len(_writer_threads())
         with patch.object(CaseDB, "get_case_metadata", _boom):
-            result = _try_open_existing("case-a", str(case_dir / "ev"), False, case_dir)
+            handle, result = _try_open_existing("case-a", str(case_dir / "ev"), False, case_dir)
 
         assert len(_writer_threads()) == before
-        assert isinstance(result, dict)
+        assert handle is None and result is not None
         assert result["error_type"] == "database_error"
 
     def test_a_missing_database_is_unaffected(self, case_dir: Path) -> None:
@@ -117,8 +117,8 @@ class TestOpenExistingCase:
         from mulder.server.app import _try_open_existing
 
         before = len(_writer_threads())
-        result = _try_open_existing("no-such-case", str(case_dir / "ev"), False, case_dir)
+        handle, result = _try_open_existing("no-such-case", str(case_dir / "ev"), False, case_dir)
 
         assert len(_writer_threads()) == before
-        assert isinstance(result, dict)
+        assert handle is None and result is not None
         assert result["error_type"] == "database_error"

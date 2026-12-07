@@ -890,14 +890,13 @@ def test_audit_rewrite_and_interrupted_attempt_are_visible(
 def test_unfinished_extraction_is_a_recorded_refusal(tmp_path: Path, report_case: Any) -> None:
     _, db = report_case
     store = MagicMock()
-    store.batch_ids.return_value = ["unfinished"]
-    store.get_batch_status.return_value = {"running": 1, "pending": 1}
+    store.active_batch_id.return_value = "unfinished"
     with patch("mulder.server.tools.findings.get_job_store", return_value=store):
         result = _tool_dispatch_sync["finalize_report"]()
     assert result["status"] == "blocked"
     assert db.latest_report_attempt("report-run")["status"] == "refused"
     for text in _offline(tmp_path):
-        assert "Finalization refused" in text and "unfinished still has 1 running" in text
+        assert "Finalization refused" in text and "unfinished still has active jobs" in text
 
 
 def test_markdown_only_finalization_survives_a_failed_audit_append(

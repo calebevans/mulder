@@ -45,7 +45,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_BATCH_ID_RE: re.Pattern[str] = re.compile(r"\bbg_[a-f0-9]{8}\b")
 
 _PLANNER_TURN_BUDGET: str = (
     "\n\nTURN BUDGET: This session allows {max_turns} turns. Every tool call "
@@ -936,6 +935,17 @@ class RoleRunner:
             for r in exec_results.results
         ]
 
+        sanitized_results.extend(
+            {
+                "tool": _sanitize_for_prompt(gap["tool"], 100),
+                "status": "error",
+                "coverage_gap": True,
+                "batch_id": gap["batch_id"],
+                "job_id": gap["job_id"],
+                "error": _sanitize_for_prompt(gap["error"], 500),
+            }
+            for gap in exec_results.coverage_gaps
+        )
         context: dict[str, str] = {
             "execution_results": json.dumps(sanitized_results),
             "investigation_questions": json.dumps(plan.investigation_questions),
@@ -1227,61 +1237,6 @@ class RoleRunner:
             messages=result.messages,
             turns_used=total_turns,
         )
-
-    async def ensure_batches_complete(
-        self,
-        exec_results: ExecutionResults,
-        log_prefix: str = "",
-    ) -> None:
-        """Block until all extraction batches from the executor finish.
-
-        Prefers structurally captured batch IDs from tool_result blocks.
-        Falls back to regex scanning executor messages when no structural
-        IDs were captured.
-
-        Args:
-            exec_results: Results from the executor session.
-            log_prefix: Optional prefix for dashboard log lines.
-        """
-        batch_ids: set[str] = set(exec_results.batch_ids)
-        if not batch_ids:
-            for msg in exec_results.messages:
-                batch_ids.update(_BATCH_ID_RE.findall(msg))
-
-        if not batch_ids:
-            return
-
-        ids_list = sorted(batch_ids)
-        pfx = f"[{log_prefix}] " if log_prefix else ""
-        self._dashboard.log_info(
-            f"{pfx}Waiting for {len(ids_list)} extraction batch(es) to complete"
-        )
-
-        ids_json = json.dumps(ids_list)
-        result = await self._session.execute_utility(
-            prompt=(
-                f'Call open_case with case_id="{self._case_id}", '
-                f"then call wait_all with batch_ids={ids_json}. "
-                "Return only its raw JSON output."
-            ),
-            allowed_tools=[
-                "mcp__mulder__wait_all",
-                "mcp__mulder__open_case",
-                "mcp__mulder__list_cases",
-            ],
-            label="wait_all_batches",
-            max_turns=5,
-        )
-
-        if result and result.get("all_done"):
-            self._dashboard.log_info(f"{pfx}All extraction batches confirmed complete")
-        elif result and result.get("status") == "timeout":
-            still = result.get("still_running", [])
-            self._dashboard.log_info(
-                f"{pfx}Batch wait timed out; {len(still)} batch(es) still running"
-            )
-        else:
-            self._dashboard.log_info(f"{pfx}Batch wait returned; proceeding to analysis")
 
     async def compaction_loop(
         self,

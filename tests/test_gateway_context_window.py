@@ -7,11 +7,14 @@ from __future__ import annotations
 import io
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions as Options
 
+from mulder.db import CaseDB
+from mulder.job_status import submission_scope
 from mulder.orchestrator.gates import GateResult
 from mulder.orchestrator.models import ModelConfig
 from mulder.orchestrator.phases import CATALOG
@@ -193,13 +196,17 @@ class TestFetchModelWindows:
 
 class TestSinglePhaseCompaction:
     @pytest.mark.asyncio()
-    async def test_clean_continuation_stops_compacting(self) -> None:
+    async def test_clean_continuation_stops_compacting(self, tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
         with patch("mulder.orchestrator.runner.InvestigationDashboard"):
-            orch = Orchestrator("/evidence", max_compactions=3)
-        orch._case_id = "test-case"
+            orch = Orchestrator(
+                "/evidence", case_id="test-case", db_dir=tmp_path, max_compactions=3
+            )
         outcomes = iter([True, False])
+        scopes: list[str] = []
 
         async def execute(**kwargs: object) -> PhaseResult:
+            scopes.append(submission_scope.get())
             return PhaseResult(
                 phase_name="query", messages=["m"], turns_used=1, context_exhausted=next(outcomes)
             )
@@ -213,12 +220,15 @@ class TestSinglePhaseCompaction:
         assert result.success
         assert mock_execute.call_count == 2  # initial + one continuation, not max_compactions
         assert result.turns_used == 2
+        assert scopes[0] and scopes[0] == scopes[1]
 
     @pytest.mark.asyncio()
-    async def test_repeated_overflow_is_bounded(self) -> None:
+    async def test_repeated_overflow_is_bounded(self, tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
         with patch("mulder.orchestrator.runner.InvestigationDashboard"):
-            orch = Orchestrator("/evidence", max_compactions=2)
-        orch._case_id = "test-case"
+            orch = Orchestrator(
+                "/evidence", case_id="test-case", db_dir=tmp_path, max_compactions=2
+            )
 
         async def execute(**kwargs: object) -> PhaseResult:
             return PhaseResult(

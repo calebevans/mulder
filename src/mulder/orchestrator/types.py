@@ -74,8 +74,7 @@ class ExecutionResults:
         results: List of result dicts with keys: tool, status, source, error.
         turns_used: SDK turns consumed.
         has_failures: True if any result has status "error".
-        messages: Raw text messages from the executor session, used to
-            extract batch IDs for the post-executor wait step.
+        messages: Raw text messages from the executor session.
         batch_ids: Batch IDs captured structurally from start_extraction_batch
             tool result blocks during execution.
         tool_calls: Number of extraction tool calls (including batch
@@ -91,6 +90,7 @@ class ExecutionResults:
     messages: list[str] = field(default_factory=list)
     batch_ids: set[str] = field(default_factory=set)
     tool_calls: int = 0
+    coverage_gaps: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass

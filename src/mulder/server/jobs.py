@@ -15,13 +15,16 @@ Thread safety:
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import inspect
+import json
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
@@ -29,6 +32,13 @@ from uuid import uuid4
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from pydantic import ValidationError
 
+from mulder.job_status import (
+    JobRepository,
+    ObservationError,
+    Producer,
+    bounded_text,
+    project_result,
+)
 from mulder.server.timeouts import should_defer
 
 logger = logging.getLogger(__name__)
@@ -61,6 +71,10 @@ class Batch:
     created_at: float = field(default_factory=time.monotonic)
     done_event: threading.Event = field(default_factory=threading.Event)
     retry_started: bool = False
+    repository: JobRepository | None = None
+    producer: Producer | None = None
+    context: contextvars.Context = field(default_factory=contextvars.copy_context)
+    wrappers: int = 0
 
 
 def _extract_error_detail(result: object, fallback: str = "unknown error") -> str:
@@ -149,146 +163,232 @@ class JobStore:
             max_workers=max_workers, thread_name_prefix="mulder-job"
         )
         self._tool_dispatch = tool_dispatch
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self._closing = False
+        self._active: set[str] = set()
+        self._producer: Producer | None = None
+        self._delivery_lock = threading.Lock()
+        self._delivered_shared: dict[tuple[object, str], set[str]] = {}
         self._jobs: dict[str, Job] = {}
         self._batches: dict[str, Batch] = {}
         self._delivered: dict[str, set[str]] = {}
 
-    def submit_batch(self, tasks: list[dict[str, Any]]) -> Batch:
-        """Create jobs for *tasks* and submit them to the thread pool.
-
-        Returns immediately with a ``Batch`` containing all job IDs.
-        """
-        batch_id = f"bg_{uuid4().hex[:8]}"
-        job_ids: list[str] = []
-
+    def submit_batch(
+        self,
+        tasks: list[dict[str, Any]],
+        *,
+        repository: JobRepository | None = None,
+        scope: str = "",
+        tool_call_id: str = "",
+    ) -> Batch:
+        """Commit batch membership before making jobs runnable."""
+        batch_id = f"bg_{uuid4().hex}"
+        members = [
+            Job(f"job_{uuid4().hex}", batch_id, task["tool"], task.get("args", {}))
+            for task in tasks
+        ]
         with self._lock:
-            for task in tasks:
-                job_id = f"job_{uuid4().hex[:8]}"
-                job = Job(
-                    job_id=job_id,
-                    batch_id=batch_id,
-                    tool_name=task["tool"],
-                    args=task.get("args", {}),
-                )
-                self._jobs[job_id] = job
-                job_ids.append(job_id)
-
-            batch = Batch(batch_id=batch_id, job_ids=job_ids)
+            if self._closing:
+                raise ObservationError("Extraction scheduler is shutting down")
+            if repository is not None and self._producer is None:
+                self._producer = Producer(repository.path)
+            batch = Batch(
+                batch_id,
+                [job.job_id for job in members],
+                repository=repository,
+                producer=self._producer if repository else None,
+            )
             self._batches[batch_id] = batch
+            self._jobs.update((job.job_id, job) for job in members)
             self._delivered[batch_id] = set()
+            batch.wrappers += 1
+            self._active.add(batch_id)
 
-        for job_id in job_ids:
-            ctx = contextvars.copy_context()
-            self._executor.submit(ctx.run, self._run_job, job_id)
+        try:
+            if repository is not None and batch.producer is not None:
+                repository.register(
+                    batch_id,
+                    batch.producer.token,
+                    scope,
+                    tool_call_id,
+                    [(job.job_id, job.tool_name) for job in members],
+                )
+        except BaseException:
+            with self._condition:
+                for job in members:
+                    del self._jobs[job.job_id]
+                del self._batches[batch_id]
+                del self._delivered[batch_id]
+                self._wrapper_done(batch)
+            raise
 
-        logger.info(
-            "Submitted batch %s with %d jobs: %s",
-            batch_id,
-            len(tasks),
-            [t["tool"] for t in tasks],
-        )
+        try:
+            for ordinal, job in enumerate(members):
+                try:
+                    self._schedule(batch, batch.context.copy().run, self._run_job, job.job_id)
+                except Exception as exc:
+                    logger.exception("Could not schedule extraction batch %s", batch_id)
+                    for unqueued in members[ordinal:]:
+                        self._scheduling_failure(batch, unqueued, "pending", exc)
+                    break
+            self._check_batch_done(batch_id)
+        finally:
+            self._wrapper_done(batch)
         return batch
 
-    def _run_job(self, job_id: str) -> None:
-        """Execute a single job in a worker thread.
+    def _schedule(self, batch: Batch, fn: Callable[..., Any], *args: Any) -> None:
+        def wrapped() -> None:
+            try:
+                fn(*args)
+            finally:
+                self._wrapper_done(batch)
 
-        Sets ``current_batch_id`` so that the tool's internal audit
-        logging (via ``tool_response`` / ``error_response``) records
-        the batch correlation automatically.
-        """
+        with self._lock:
+            batch.wrappers += 1
+            try:
+                self._executor.submit(wrapped)
+            except BaseException:
+                self._wrapper_done(batch)
+                raise
+
+    def _wrapper_done(self, batch: Batch) -> None:
+        with self._condition:
+            batch.wrappers -= 1
+            if not batch.wrappers:
+                self._active.remove(batch.batch_id)
+                self._condition.notify_all()
+
+    def _transition(
+        self, batch: Batch, job: Job, expected: str, expected_attempt: int, **values: Any
+    ) -> bool:
+        if batch.repository is None or batch.producer is None:
+            return True
+        try:
+            changed = batch.repository.transition(
+                batch.batch_id,
+                job.job_id,
+                batch.producer.token,
+                expected,
+                expected_attempt,
+                **values,
+            )
+        except ObservationError:
+            logger.exception("Could not persist extraction state for %s", job.job_id)
+            return False
+        if not changed:
+            logger.error("Extraction state changed unexpectedly for %s", job.job_id)
+        return changed
+
+    def _scheduling_failure(self, batch: Batch, job: Job, expected: str, exc: Exception) -> None:
+        error = bounded_text(f"Extraction scheduling failed: {exc}")
+        self._transition(
+            batch,
+            job,
+            expected,
+            int(expected == "deferred"),
+            state="failed",
+            error=error,
+            finished_at=time.time(),
+        )
+        with self._lock:
+            job.status = "failed"
+            job.error = error
+            job.completed_at = time.monotonic()
+
+    def _run_job(self, job_id: str, retry: bool = False) -> None:
+        """Claim once, execute on the producer, then publish the wrapper result."""
+        from mulder.server.app import wait_for_resources
         from mulder.server.helpers import current_batch_id
 
         with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                return
-            job.status = "running"
-            job.started_at = time.monotonic()
-
-        tool_name = job.tool_name
-        fn = self._tool_dispatch.get(tool_name)
-
-        if fn is None:
-            with self._lock:
-                job.status = "failed"
-                job.error = f"Unknown tool: {tool_name}"
-                job.completed_at = time.monotonic()
-            logger.info("%s %s|%s|%s", _JOB_COMPLETE_MARKER, tool_name, "failed", job.error)
-            return
-
-        from mulder.server.app import wait_for_resources
-
-        current_batch_id.set(job.batch_id)
+            job = self._jobs[job_id]
+            batch = self._batches[job.batch_id]
+        expected = "deferred" if retry else "pending"
+        attempt = 2 if retry else 1
         try:
-            wait_for_resources(tool_name)
-            result = fn(**job.args)
-
-            is_timeout = isinstance(result, dict) and result.get("error_type") == "timeout"
-            is_error = isinstance(result, dict) and (
-                result.get("status") == "error"
-                or bool(result.get("error"))
-                or bool(result.get("error_message"))
-            )
-
-            if is_timeout:
-                error_detail = _extract_error_detail(result, "timeout")
-                other_running = self._count_running_in_batch(job.batch_id, job_id)
-
-                if should_defer(other_running):
-                    with self._lock:
-                        job.status = "deferred"
-                        job.result = result
-                        job.error = f"Deferred: {error_detail}"
-                        job.completed_at = time.monotonic()
-                    logger.warning("Job %s (%s) deferred for retry", job_id, tool_name)
-                    logger.info(
-                        "%s %s|%s|%s",
-                        _JOB_COMPLETE_MARKER,
-                        tool_name,
-                        "deferred",
-                        error_detail,
-                    )
-                else:
-                    with self._lock:
-                        job.status = "failed"
-                        job.result = result
-                        job.error = error_detail
-                        job.completed_at = time.monotonic()
-                    logger.warning("Job %s (%s) timed out under low load", job_id, tool_name)
-                    logger.info(
-                        "%s %s|%s|%s",
-                        _JOB_COMPLETE_MARKER,
-                        tool_name,
-                        "failed",
-                        error_detail,
-                    )
-            elif is_error:
+            if not self._transition(
+                batch,
+                job,
+                expected,
+                attempt - 1,
+                state="running",
+                attempt=attempt,
+                started_at=time.time(),
+                error=None,
+                finished_at=None,
+                result=None,
+            ):
                 with self._lock:
                     job.status = "failed"
-                    job.result = result
-                    job.error = _extract_error_detail(result, "unknown error")
-                    job.completed_at = time.monotonic()
-                logger.warning("Job %s (%s) returned error: %s", job_id, tool_name, job.error)
-                logger.info("%s %s|%s|%s", _JOB_COMPLETE_MARKER, tool_name, "failed", job.error)
-            else:
-                with self._lock:
-                    job.status = "completed"
-                    job.result = result
-                    job.completed_at = time.monotonic()
-                logger.info("Job %s (%s) completed", job_id, tool_name)
-                logger.info("%s %s|%s|", _JOB_COMPLETE_MARKER, tool_name, "completed")
-
-        except Exception as exc:
-            logger.exception("Job %s (%s) failed", job_id, tool_name)
+                return
             with self._lock:
-                job.status = "failed"
-                job.error = f"{tool_name} failed: {exc}"
+                job.status = "running"
+                job.started_at = time.monotonic()
+
+            state: Literal["deferred", "failed", "completed"] = "completed"
+            result = None
+            error = None
+            token = current_batch_id.set(job.batch_id)
+            tool = job.tool_name
+            try:
+                fn = self._tool_dispatch.get(tool)
+                if fn is None:
+                    state, error = "failed", f"Unknown tool: {tool}"
+                else:
+                    wait_for_resources(tool)
+                    result = fn(**job.args)
+                    if inspect.iscoroutine(result):
+                        result = asyncio.run(result)
+                    if isinstance(result, dict):
+                        if result.get("error_type") == "timeout":
+                            error = _extract_error_detail(result, "timeout")
+                            if not retry and should_defer(
+                                self._count_running_in_batch(job.batch_id, job_id)
+                            ):
+                                state, error = "deferred", f"Deferred: {error}"
+                            else:
+                                state = "failed"
+                        elif result.get("status") == "error" or any(
+                            result.get(key) for key in ("error", "error_message")
+                        ):
+                            state, error = "failed", _extract_error_detail(result)
+            except Exception as exc:
+                logger.exception("Job %s (%s) failed", job_id, tool)
+                state, error = "failed", f"{tool} failed: {exc}"
+            finally:
+                current_batch_id.reset(token)
+
+            with self._lock:
+                job.result = result
+            if batch.repository is not None:
+                error = bounded_text(error) if error is not None else None
+                try:
+                    projected = project_result(result)
+                except Exception:
+                    logger.exception("Could not project extraction result for %s", job_id)
+                    projected = '{"result_projected":true,"result_truncated":true}'
+                if not self._transition(
+                    batch,
+                    job,
+                    "running",
+                    attempt,
+                    state=state,
+                    result=projected,
+                    error=error,
+                    finished_at=time.time(),
+                ):
+                    state = "failed"
+
+            with self._lock:
+                job.status = state
+                job.result = result
+                job.error = error
                 job.completed_at = time.monotonic()
-            logger.info("%s %s|%s|%s", _JOB_COMPLETE_MARKER, tool_name, "failed", job.error)
+            logger.info("%s %s|%s|%s", _JOB_COMPLETE_MARKER, tool, state, error or "")
         finally:
-            current_batch_id.set(None)
-            self._check_batch_done(job.batch_id)
+            if not retry:
+                self._check_batch_done(job.batch_id)
 
     def _count_running_in_batch(self, batch_id: str, exclude_job_id: str) -> int:
         """Count jobs in *batch_id* that are running, excluding *exclude_job_id*."""
@@ -307,7 +407,7 @@ class JobStore:
         """Signal batch completion or spawn deferred retry if needed.
 
         When all active jobs finish but deferred jobs remain, spawns a
-        daemon thread that retries them sequentially with full resources.
+        managed task that retries them sequentially with full resources.
         The ``done_event`` is only set when no deferred jobs remain.
         """
         with self._lock:
@@ -322,99 +422,37 @@ class JobStore:
             if active:
                 return
 
-            if deferred:
-                if batch.retry_started:
-                    return
-                batch.retry_started = True
-                threading.Thread(
-                    target=self._retry_deferred,
-                    args=(batch_id, [j.job_id for j in deferred]),
-                    daemon=True,
-                ).start()
+            if not deferred:
+                batch.done_event.set()
                 return
+            if batch.retry_started:
+                return
+            batch.retry_started = True
 
+        try:
+            self._schedule(batch, self._retry_deferred, batch_id, [job.job_id for job in deferred])
+        except Exception as exc:
+            for job in deferred:
+                self._scheduling_failure(batch, job, "deferred", exc)
             batch.done_event.set()
 
     def _retry_deferred(self, batch_id: str, job_ids: list[str]) -> None:
-        """Retry deferred jobs sequentially with full system resources.
-
-        Runs each deferred job one at a time after all other batch jobs
-        have completed.  On retry, any error (including another timeout)
-        marks the job as permanently failed.
-        """
-        from mulder.server.app import wait_for_resources
-        from mulder.server.helpers import current_batch_id
-
-        for job_id in job_ids:
-            with self._lock:
-                job = self._jobs.get(job_id)
-                if job is None:
-                    continue
-                job.status = "running"
-                job.error = None
-                job.started_at = time.monotonic()
-
-            tool_name = job.tool_name
-            fn = self._tool_dispatch.get(tool_name)
-            if fn is None:
-                with self._lock:
-                    job.status = "failed"
-                    job.error = "Unknown tool on retry"
-                    job.completed_at = time.monotonic()
-                continue
-
-            current_batch_id.set(batch_id)
-            try:
-                wait_for_resources(tool_name)
-                result = fn(**job.args)
-                is_error = isinstance(result, dict) and (
-                    bool(result.get("error"))
-                    or result.get("status") == "error"
-                    or bool(result.get("error_message"))
-                )
-                with self._lock:
-                    job.status = "failed" if is_error else "completed"
-                    job.result = result
-                    job.error = _extract_error_detail(result) if is_error else None
-                    job.completed_at = time.monotonic()
-
-                if is_error:
-                    logger.warning(
-                        "Job %s (%s) failed on retry: %s",
-                        job_id,
-                        tool_name,
-                        job.error,
-                    )
-                    logger.info(
-                        "%s %s|%s|%s",
-                        _JOB_COMPLETE_MARKER,
-                        tool_name,
-                        "failed",
-                        job.error,
-                    )
-                else:
-                    logger.info("Job %s (%s) completed on retry", job_id, tool_name)
-                    logger.info("%s %s|%s|", _JOB_COMPLETE_MARKER, tool_name, "completed")
-            except Exception as exc:
-                logger.exception("Job %s (%s) failed on retry", job_id, tool_name)
-                with self._lock:
-                    job.status = "failed"
-                    job.error = f"{tool_name} retry failed: {exc}"
-                    job.completed_at = time.monotonic()
-                logger.info(
-                    "%s %s|%s|%s",
-                    _JOB_COMPLETE_MARKER,
-                    tool_name,
-                    "failed",
-                    job.error,
-                )
-            finally:
-                current_batch_id.set(None)
-
+        """Retry timed-out jobs sequentially in fresh submission contexts."""
         with self._lock:
-            batch = self._batches.get(batch_id)
-            if batch is not None:
-                batch.done_event.set()
+            batch = self._batches[batch_id]
+        for job_id in job_ids:
+            batch.context.copy().run(self._run_job, job_id, True)
+        batch.done_event.set()
+
+    def active_batch_id(self) -> str | None:
+        with self._lock:
+            return next(iter(self._active), None)
+
+    def release_producer(self) -> None:
+        with self._lock:
+            if self._producer is not None:
+                self._producer.close()
+                self._producer = None
 
     def batch_ids(self) -> list[str]:
         """Return a snapshot of all known batch IDs."""
@@ -438,7 +476,7 @@ class JobStore:
         """
         with self._lock:
             batch = self._batches.get(batch_id)
-            if batch is None:
+            if batch is None or batch.repository is not None:
                 return None
 
             counts: dict[str, int] = {
@@ -471,6 +509,8 @@ class JobStore:
             "total": len(batch.job_ids),
             **counts,
             "all_done": still_active == 0,
+            "all_succeeded": counts["completed"] == len(batch.job_ids),
+            "interrupted": 0,
         }
         if running_jobs:
             result["running_jobs"] = running_jobs
@@ -497,7 +537,7 @@ class JobStore:
         """
         with self._lock:
             batch = self._batches.get(batch_id)
-            if batch is None:
+            if batch is None or batch.repository is not None:
                 return None
 
             delivered = self._delivered.setdefault(batch_id, set())
@@ -529,6 +569,61 @@ class JobStore:
 
             return results
 
+    def get_local_job_result(self, job_id: str) -> tuple[bool, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return (True, job.result) if job is not None else (False, None)
+
+    def get_shared_results(
+        self,
+        repository: JobRepository,
+        batch_id: str,
+        tool_names: list[str] | None = None,
+        only_new: bool = True,
+    ) -> list[dict[str, Any]] | None:
+        with self.shared_result_delivery(repository, batch_id, tool_names, only_new) as results:
+            return results
+
+    @contextmanager
+    def shared_result_delivery(
+        self,
+        repository: JobRepository,
+        batch_id: str,
+        tool_names: list[str] | None = None,
+        only_new: bool = True,
+    ) -> Iterator[list[dict[str, Any]] | None]:
+        """Mark rows delivered only after successful response preparation."""
+        rows = repository.snapshot([batch_id]).get(batch_id)
+        if rows is None:
+            yield None
+            return
+        with self._delivery_lock:
+            key = ((repository.path, repository.case_id, repository.identity), batch_id)
+            delivered = self._delivered_shared.setdefault(key, set())
+            results = []
+            for row in rows:
+                job_id = row["job_id"]
+                if row["state"] != "completed" or (only_new and job_id in delivered):
+                    continue
+                if tool_names and row["tool"] not in tool_names:
+                    continue
+                results.append(
+                    {
+                        "job_id": job_id,
+                        "tool": row["tool"],
+                        "result": json.loads(row["result"]),
+                        "elapsed_ms": round((row["finished_at"] - row["started_at"]) * 1000),
+                    }
+                )
+            yield results
+            delivered.update(row["job_id"] for row in results)
+
     def shutdown(self, wait: bool = False) -> None:
         """Shut down the thread pool."""
+        with self._condition:
+            self._closing = True
+            if wait:
+                self._condition.wait_for(lambda: self.active_batch_id() is None)
         self._executor.shutdown(wait=wait)
+        if wait:
+            self.release_producer()

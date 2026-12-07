@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,7 @@ from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock
 from click.testing import CliRunner
 
 from mulder.cli import cli
+from mulder.db import CaseDB
 from mulder.orchestrator.errors import (
     FATAL_ERRORS,
     AuthenticationError,
@@ -356,9 +358,9 @@ class TestSessionDoesNotRaise:
             assert not result.success
 
 
-def _make_orchestrator() -> Orchestrator:
+def _make_orchestrator(db_dir: Path | None = None) -> Orchestrator:
     with patch("mulder.orchestrator.runner.InvestigationDashboard"):
-        orch = Orchestrator(evidence_path="/evidence", case_id="test-case")
+        orch = Orchestrator(evidence_path="/evidence", case_id="test-case", db_dir=db_dir or "")
     return orch
 
 
@@ -472,9 +474,10 @@ class TestPipelineStops:
         assert [p.success for p in result.phases] == [True, False, False]
 
     @pytest.mark.asyncio()
-    async def test_run_stops_at_the_phase_that_ran_dry(self) -> None:
+    async def test_run_stops_at_the_phase_that_ran_dry(self, tmp_path: Path) -> None:
         """Catalog passes, extraction runs dry: nothing after it is started."""
-        orch = _make_orchestrator()
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
+        orch = _make_orchestrator(tmp_path)
         catalog = json.dumps(
             {
                 "case_id": "test-case",

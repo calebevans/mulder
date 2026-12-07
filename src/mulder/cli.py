@@ -385,6 +385,7 @@ def investigate(
 
     from mulder.orchestrator.errors import (
         AuthenticationError,
+        ExtractionBarrierError,
         ModelNotAvailableError,
         OutOfCreditError,
     )
@@ -433,6 +434,9 @@ def investigate(
                 err=True,
             )
         raise SystemExit(2) from None
+    except ExtractionBarrierError as exc:
+        click.echo(f"\nInvestigation stopped before analysis handoff: {exc}", err=True)
+        raise SystemExit(1) from None
     except OutOfCreditError as exc:
         click.echo(
             f"\nError: the API account is out of credit or over its quota.\n  {exc}",

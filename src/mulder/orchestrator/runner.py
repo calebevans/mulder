@@ -13,15 +13,25 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from mulder.db import CaseDB
+from mulder.job_status import (
+    ACTIVE,
+    JobRepository,
+    ObservationError,
+    batch_status,
+    submission_scope,
+)
 from mulder.orchestrator.budget import TokenBudget, TokenBudgetReached
 from mulder.orchestrator.display import InvestigationDashboard
-from mulder.orchestrator.errors import FATAL_ERRORS
+from mulder.orchestrator.errors import FATAL_ERRORS, ExtractionBarrierError
 from mulder.orchestrator.evidence import EvidenceContext, ServerBridge
 from mulder.orchestrator.fallback import not_completed
 from mulder.orchestrator.gates import (
@@ -44,7 +54,7 @@ from mulder.orchestrator.phases import (
 )
 from mulder.orchestrator.proxy import ProxyManager
 from mulder.orchestrator.roles import RoleRunner
-from mulder.orchestrator.session import SessionExecutor
+from mulder.orchestrator.session import SessionExecutor, scope_attestations
 from mulder.orchestrator.types import (
     EffortLevel,
     ExecutionResults,
@@ -63,6 +73,9 @@ from mulder.patterns import (
 from mulder.report.provenance import RUN_ID_ENV, UNATTEMPTED, run_report_written
 
 logger = logging.getLogger(__name__)
+_EXTRACTION_WAIT_SECONDS = 1800.0
+_EXTRACTION_POLL_SECONDS = 0.25
+_ProducerResult = TypeVar("_ProducerResult", PhaseResult, ExecutionResults)
 
 #: Appended to the report prompt when analysis stopped at the token budget.
 #: ``left`` carries system names, which come from evidence file names.
@@ -598,6 +611,10 @@ class Orchestrator:
             self.dashboard.log_gate_fail(str(fatal))
             raise fatal
 
+        for task in tasks:
+            if task.cancelled():
+                task.result()  # Propagate child cancellation before any downstream phase.
+
         for i, res in enumerate(results):
             if isinstance(res, TokenBudgetReached):
                 # Not a failure of this group: its systems stay unfinished in
@@ -616,6 +633,9 @@ class Orchestrator:
 
         # Unlike a fatal error this cancelled nobody: workers finished the
         # session they were in, and each group's next session was refused.
+        barrier = next((res for res in results if isinstance(res, ExtractionBarrierError)), None)
+        if barrier is not None:
+            raise barrier
         stop = next((res for res in results if isinstance(res, TokenBudgetReached)), None)
         if stop is not None:
             raise stop
@@ -695,40 +715,52 @@ class Orchestrator:
                 )
                 self.dashboard.log_info(f"Retry {attempt}/{phase.max_retries}")
 
-            started = datetime.now(UTC)
-            try:
-                phase_result = await self._session.execute(
+            async def run_attempt(prompt: str = prompt) -> PhaseResult:
+                started = datetime.now(UTC)
+                try:
+                    phase_result = await self._session.execute(
+                        system_prompt=phase.single_system_prompt,
+                        prompt=prompt,
+                        model=model,
+                        allowed_tools=phase.single_allowed_tools,
+                        disallowed_tools=phase.disallowed_tools,
+                        max_turns=phase.single_max_turns,
+                    )
+                except FATAL_ERRORS as exc:
+                    self.dashboard.log_gate_fail(str(exc))
+                    raise
+                # The session names every result "query"; the summary table and
+                # the partial report look phases up by their own name.
+                phase_result.phase_name = phase.name
+
+                # Continuation for context overflow or turn-limit exhaustion:
+                # the loop the split-mode roles use, so a single-mode session
+                # wraps up and hands off the same way.
+                phase_result.turns_used += await self._roles.compaction_loop(
+                    result=phase_result,
                     system_prompt=phase.single_system_prompt,
-                    prompt=prompt,
                     model=model,
                     allowed_tools=phase.single_allowed_tools,
                     disallowed_tools=phase.disallowed_tools,
                     max_turns=phase.single_max_turns,
+                    continuation_prompt=self._build_compaction_prompt(phase, effective_vars),
+                    role_label=phase.name,
+                    task_prompt=prompt,
+                    handoff_system=phase.name,
+                    started=started,
                 )
-            except FATAL_ERRORS as exc:
-                self.dashboard.log_gate_fail(str(exc))
-                raise
-            # The session names every result "query"; the summary table and
-            # the partial report look phases up by their own name.
-            phase_result.phase_name = phase.name
-            accumulated_turns += phase_result.turns_used
+                return phase_result
 
-            # Continuation for context overflow or turn-limit exhaustion:
-            # the loop the split-mode roles use, so a single-mode session
-            # wraps up and hands off the same way.
-            accumulated_turns += await self._roles.compaction_loop(
-                result=phase_result,
-                system_prompt=phase.single_system_prompt,
-                model=model,
-                allowed_tools=phase.single_allowed_tools,
-                disallowed_tools=phase.disallowed_tools,
-                max_turns=phase.single_max_turns,
-                continuation_prompt=self._build_compaction_prompt(phase, effective_vars),
-                role_label=phase.name,
-                task_prompt=prompt,
-                handoff_system=phase.name,
-                started=started,
-            )
+            if phase.name == CATALOG.name:
+                try:
+                    phase_result = await self._run_scoped_producer(run_attempt)
+                except ExtractionBarrierError as exc:
+                    if not isinstance(exc.__cause__, FileNotFoundError):
+                        raise
+                    return PhaseResult(phase_name=phase.name, success=False)
+            else:
+                phase_result = await run_attempt()
+            accumulated_turns += phase_result.turns_used
 
             gate = await self._validate_phase(phase, phase_result)
             phase_result.gate_result = gate
@@ -884,8 +916,14 @@ class Orchestrator:
 
                             # Step 2: Executor
                             self._update_dashboard_sub_step(phase, "Executing", log_prefix)
-                            exec_results = await self._roles.run_executor(
-                                phase, plan, log_prefix, task_system=task_sys
+                            exec_results = await self._run_scoped_producer(
+                                partial(
+                                    self._roles.run_executor,
+                                    phase,
+                                    plan,
+                                    log_prefix,
+                                    task_system=task_sys,
+                                )
                             )
 
                             if exec_results.tool_calls == 0:
@@ -912,9 +950,6 @@ class Orchestrator:
                                 )
                                 executor_idle = True
                                 break
-
-                            # Step 2.5: Wait for all background batches to finish
-                            await self._roles.ensure_batches_complete(exec_results, log_prefix)
 
                         # Step 3: Analyst
                         self._update_dashboard_sub_step(phase, "Analyzing", log_prefix)
@@ -999,6 +1034,107 @@ class Orchestrator:
         self.dashboard.log_gate_fail(f"{phase.name} FAILED after {1 + phase.max_retries} attempts")
         combined_result.success = False
         return combined_result
+
+    async def _run_scoped_producer(
+        self, invoke: Callable[[], Awaitable[_ProducerResult]]
+    ) -> _ProducerResult:
+        """Account for admitted extraction work on every producer exit path."""
+        if not self._case_id:
+            return await invoke()
+        scope = uuid4().hex
+        token = submission_scope.set(scope)
+        attested: set[str] = set()
+        attestation_token = scope_attestations.set(attested)
+        try:
+            try:
+                result = await invoke()
+            except FATAL_ERRORS:
+                raise
+            except Exception:
+                await self._complete_extraction_scope(scope, attested)
+                raise
+            ids, gaps = await self._complete_extraction_scope(scope, attested | result.batch_ids)
+            if isinstance(result, ExecutionResults):
+                if ids:
+                    result.tool_calls = max(result.tool_calls, 1)
+                result.coverage_gaps.extend(gaps)
+                result.has_failures |= bool(gaps)
+            return result
+        except FATAL_ERRORS + (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.to_thread(
+                    self._seal_extraction_scope, scope, time.monotonic() + 0.25
+                )
+            raise
+        finally:
+            scope_attestations.reset(attestation_token)
+            submission_scope.reset(token)
+
+    def _seal_extraction_scope(
+        self, scope: str, deadline: float
+    ) -> tuple[JobRepository, set[str]]:
+        repository = JobRepository(
+            self._db_dir / f"{self._case_id}.db", self._case_id, self.report_run_id
+        )
+        return repository, repository.seal(scope, deadline)
+
+    async def _complete_extraction_scope(
+        self, scope: str, attested: set[str]
+    ) -> tuple[set[str], list[dict[str, str]]]:
+        deadline = time.monotonic() + _EXTRACTION_WAIT_SECONDS
+        ids: set[str] = set()
+        try:
+            repository, ids = await asyncio.to_thread(self._seal_extraction_scope, scope, deadline)
+            if missing := attested - ids:
+                raise ObservationError(
+                    f"Submitted batch IDs outside this scope: {sorted(missing)}"
+                )
+            while ids:
+                rows = await asyncio.to_thread(repository.snapshot, ids, deadline=deadline)
+                if rows.keys() != ids:
+                    raise ObservationError(
+                        f"Missing registered batches: {sorted(ids - rows.keys())}"
+                    )
+                statuses = [batch_status(bid, members) for bid, members in rows.items()]
+                interrupted = [
+                    {"batch_id": status["batch_id"], **job}
+                    for status in statuses
+                    for job in status.get("interrupted_jobs", [])
+                ]
+                if interrupted:
+                    raise ObservationError(f"Extraction interrupted: {interrupted}")
+                active = [status["batch_id"] for status in statuses if not status["all_done"]]
+                if not active:
+                    gaps = [
+                        {
+                            "batch_id": status["batch_id"],
+                            "job_id": job["job_id"],
+                            "tool": job["tool"],
+                            "error": job["error"] or "Unknown extraction error",
+                        }
+                        for status in statuses
+                        for job in status.get("failed_jobs", [])
+                    ]
+                    if gaps:
+                        self.dashboard.log_info(
+                            f"Extraction settled with {len(gaps)} failed job(s) in {sorted(ids)}"
+                        )
+                    return ids, gaps
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    waiting = {
+                        bid: [row["job_id"] for row in rows[bid] if row["state"] in ACTIVE]
+                        for bid in active
+                    }
+                    raise ObservationError(f"Extraction wait timed out for {waiting}")
+                await asyncio.sleep(min(_EXTRACTION_POLL_SECONDS, left))
+        except (ObservationError, OSError) as exc:
+            error = ExtractionBarrierError(
+                f"Extraction scope {scope} for case {self._case_id}, batches {sorted(ids)}: {exc}"
+            )
+            self.dashboard.log_gate_fail(str(error))
+            raise error from exc
+        return ids, []
 
     # ------------------------------------------------------------------
     # Dashboard helpers

@@ -14,11 +14,14 @@ calls are conditional rather than mandatory.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mulder.server.app import get_ctx, has_ctx, mcp
+from mulder.job_status import ACTIVE, JobRepository, ObservationError, batch_status
+from mulder.server.app import get_cfg, get_ctx, has_ctx, mcp
 from mulder.server.jobs import fill_case_id, validate_tool_args
 from mulder.server.tool_access import Role, may_dispatch, tool_access
 
@@ -27,6 +30,16 @@ if TYPE_CHECKING:
 from mulder.server.helpers import hash_output, make_tool_call_id, tool_already_indexed
 
 logger = logging.getLogger(__name__)
+_BATCH_CONTROL_TOOLS = frozenset(
+    {
+        "open_case",
+        "scan_evidence",
+        "start_extraction_batch",
+        "wait",
+        "wait_all",
+        "run_parallel",
+    }
+)
 
 
 def _rejection_message(rejected: list[dict[str, Any]], not_available: list[dict[str, Any]]) -> str:
@@ -51,6 +64,38 @@ def _get_job_store() -> JobStore:
     from mulder.server.app import get_job_store
 
     return get_job_store()
+
+
+def _repository() -> JobRepository | None:
+    if not has_ctx():
+        return None
+    ctx = get_ctx()
+    return JobRepository(
+        ctx.db.db_path,
+        ctx.case_id,
+        get_cfg().run_id,
+        identity=ctx.db.file_identity,
+        generation=ctx.db.generation,
+    )
+
+
+def _statuses(
+    store: JobStore, repository: JobRepository | None, ids: list[str], deadline: float
+) -> dict[str, dict[str, Any]]:
+    if repository is not None:
+        members = repository.snapshot(ids, deadline=deadline)
+        return {bid: batch_status(bid, members[bid]) for bid in ids if bid in members}
+    return {bid: status for bid in ids if (status := store.get_batch_status(bid)) is not None}
+
+
+def _observation_error(exc: Exception, **envelope: Any) -> dict[str, Any]:
+    logger.error("Extraction status: %s", exc)
+    return {
+        **envelope,
+        "status": "error",
+        "error_type": "extraction_status",
+        "error_message": str(exc),
+    }
 
 
 @mcp.tool()
@@ -126,10 +171,8 @@ def start_extraction_batch(tasks: list[dict[str, Any]]) -> dict[str, Any]:
         tool_name = task["tool"]
         # Only tools the calling session itself may call can be queued; a
         # nested dispatcher is held to the same rule.
-        if not may_dispatch(tool_name):
-            logger.warning(
-                "Refusing %s in batch: not in the calling session's allowed tools", tool_name
-            )
+        if tool_name in _BATCH_CONTROL_TOOLS or not may_dispatch(tool_name):
+            logger.warning("Refusing %s in batch: unavailable for queued execution", tool_name)
             not_available.append(
                 {
                     "tool": tool_name,
@@ -138,6 +181,11 @@ def start_extraction_batch(tasks: list[dict[str, Any]]) -> dict[str, Any]:
             )
             continue
         args = fill_case_id(_tool_dispatch_sync[tool_name], task.get("args", {}), open_case_id)
+        if open_case_id is not None and args.get("case_id", open_case_id) != open_case_id:
+            rejected.append(
+                {"tool": tool_name, "args": args, "error": "case_id must match the open case"}
+            )
+            continue
         validated = validate_tool_args(_tool_dispatch_sync[tool_name], args)
         if isinstance(validated, str):
             logger.warning("Rejecting %s in batch: %s", tool_name, validated)
@@ -211,7 +259,28 @@ def start_extraction_batch(tasks: list[dict[str, Any]]) -> dict[str, Any]:
             "tasks_skipped": skipped,
         }
 
-    batch = store.submit_batch(tasks_to_submit)
+    try:
+        repository = _repository()
+        from mulder.server.app import ServerConfig
+
+        try:
+            cfg = get_cfg()
+        except RuntimeError:
+            cfg = ServerConfig(db_dir=Path("."))
+        if cfg.run_id and (
+            not cfg.scope or repository is None or open_case_id != cfg.intended_case
+        ):
+            raise ObservationError(
+                "Run-tagged extraction requires its submission scope and intended open case"
+            )
+        batch = store.submit_batch(
+            tasks_to_submit,
+            repository=repository,
+            scope=cfg.scope,
+            tool_call_id=tc_id,
+        )
+    except (ObservationError, OSError) as exc:
+        return _observation_error(exc, tool_call_id=tc_id)
 
     elapsed = (time.monotonic() - t0) * 1000
     try:
@@ -280,7 +349,10 @@ def check_extraction_status(batch_id: str) -> dict[str, Any]:
     t0 = time.monotonic()
 
     store = _get_job_store()
-    status = store.get_batch_status(batch_id)
+    try:
+        status = _statuses(store, _repository(), [batch_id], t0 + 5).get(batch_id)
+    except (ObservationError, OSError) as exc:
+        return _observation_error(exc, tool_call_id=tc_id)
 
     elapsed = (time.monotonic() - t0) * 1000
     try:
@@ -358,8 +430,28 @@ def get_completed_results(
     t0 = time.monotonic()
 
     store = _get_job_store()
-    results = store.get_completed_results(batch_id, tool_names=tool_names, only_new=True)
+    try:
+        repository = _repository()
+    except (ObservationError, OSError) as exc:
+        return _observation_error(exc, tool_call_id=tc_id)
 
+    if repository is not None:
+        try:
+            with store.shared_result_delivery(repository, batch_id, tool_names) as results:
+                return _completed_results_response(tc_id, t0, batch_id, tool_names, results)
+        except ObservationError as exc:
+            return _observation_error(exc, tool_call_id=tc_id)
+    results = store.get_completed_results(batch_id, tool_names=tool_names, only_new=True)
+    return _completed_results_response(tc_id, t0, batch_id, tool_names, results)
+
+
+def _completed_results_response(
+    tc_id: str,
+    t0: float,
+    batch_id: str,
+    tool_names: list[str] | None,
+    results: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
     elapsed = (time.monotonic() - t0) * 1000
 
     if results is None:
@@ -393,6 +485,20 @@ def get_completed_results(
             if "tool_call_id" in res:
                 sub_call_ids.append(res["tool_call_id"])
                 summary["tool_call_id"] = res["tool_call_id"]
+            if "source" in res:
+                summary["source"] = res["source"]
+            if res.get("result_projected") is True:
+                for key in (
+                    "result_projected",
+                    "result_truncated",
+                    "omitted_identifiers",
+                    "result",
+                    "result_preview",
+                    "citation_id",
+                    "citation_ids",
+                ):
+                    if key in res:
+                        summary[key] = res[key]
             if "source_name" in res:
                 summary["source_name"] = res["source_name"]
             if "windows_indexed" in res:
@@ -409,7 +515,7 @@ def get_completed_results(
             summary["result"] = res
         summaries.append(summary)
 
-    try:
+    if has_ctx():
         ctx = get_ctx()
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
@@ -419,7 +525,7 @@ def get_completed_results(
             duration_ms=elapsed,
             sub_calls=sub_call_ids,
         )
-    except RuntimeError:
+    else:
         logger.warning("Audit skipped: no active case context for get_completed_results")
 
     return {
@@ -460,58 +566,23 @@ def wait_all(
 
     store = _get_job_store()
     interval = max(poll_interval, 1)
-    max_wait = 1800
-
-    errors: dict[str, str] = {}
-    valid_ids: list[str] = []
-    for bid in batch_ids:
-        status = store.get_batch_status(bid)
-        if status is None:
-            errors[bid] = f"Unknown batch: {bid}"
-        else:
-            valid_ids.append(bid)
-
-    if errors and not valid_ids:
-        elapsed = (time.monotonic() - t0) * 1000
-        try:
-            ctx = get_ctx()
-            ctx.audit.log_tool_call(
-                tool_call_id=tc_id,
-                tool_name="wait_all",
-                params={"batch_ids": batch_ids},
-                output_hash=hash_output({"error": "all_invalid"}),
-                duration_ms=elapsed,
-                status="error",
-            )
-        except RuntimeError:
-            logger.warning("Audit skipped: no active case context for wait_all")
-        return {
-            "tool_call_id": tc_id,
-            "status": "error",
-            "error_message": "All batch IDs are invalid",
-            "invalid_batches": errors,
-        }
-
-    deadline = t0 + max_wait
-    completed_batches: dict[str, dict[str, object]] = {}
-    remaining = set(valid_ids)
-
-    while remaining and time.monotonic() < deadline:
-        for bid in list(remaining):
-            status = store.get_batch_status(bid)
-            if status is not None and status.get("all_done", False):
-                completed_batches[bid] = status
-                remaining.discard(bid)
-        if remaining:
-            time.sleep(interval)
-
-    for bid in remaining:
-        status = store.get_batch_status(bid)
-        if status is not None:
-            completed_batches[bid] = status
+    deadline = t0 + 1800
+    ids = list(dict.fromkeys(batch_ids))
+    try:
+        repository = _repository() if ids else None
+        while True:
+            statuses = _statuses(store, repository, ids, deadline)
+            errors = {bid: f"Unknown batch: {bid}" for bid in ids if bid not in statuses}
+            remaining = [bid for bid, status in statuses.items() if not status["all_done"]]
+            left = deadline - time.monotonic()
+            if errors or not remaining or left <= 0:
+                break
+            time.sleep(min(interval, left))
+    except (ObservationError, OSError) as exc:
+        return _observation_error(exc, tool_call_id=tc_id, all_done=False, all_succeeded=False)
 
     elapsed = (time.monotonic() - t0) * 1000
-    all_done = len(remaining) == 0
+    all_done = not errors and not remaining
 
     try:
         ctx = get_ctx()
@@ -521,20 +592,27 @@ def wait_all(
             params={"batch_ids": batch_ids},
             output_hash=hash_output({"all_done": all_done, "count": len(batch_ids)}),
             duration_ms=elapsed,
+            status="error" if errors else None,
         )
     except RuntimeError:
         logger.warning("Audit skipped: no active case context for wait_all")
 
     result: dict[str, object] = {
         "tool_call_id": tc_id,
-        "status": "done" if all_done else "timeout",
+        "status": "error" if errors else ("done" if all_done else "timeout"),
         "all_done": all_done,
         "waited_seconds": int(time.monotonic() - t0),
-        "batch_results": completed_batches,
+        "batch_results": statuses,
+        "all_succeeded": all_done and all(status["all_succeeded"] for status in statuses.values()),
     }
     if errors:
         result["invalid_batches"] = errors
-    if not all_done:
+        result["error_message"] = (
+            "Some batch IDs are invalid" if statuses else "All batch IDs are invalid"
+        )
+        if remaining:
+            result["still_running"] = remaining
+    elif not all_done:
         still_running = list(remaining)
         result["still_running"] = still_running
         result["message"] = (
@@ -543,7 +621,7 @@ def wait_all(
         )
     else:
         result["message"] = (
-            f"All {len(valid_ids)} batch(es) complete. "
+            f"All {len(statuses)} batch(es) complete. "
             f"Call get_completed_results for each batch to retrieve results."
         )
     return result
@@ -572,82 +650,78 @@ def wait(
     """
     max_wait = min(max(seconds, 10), 1800)
 
-    if job_id is not None:
+    if job_id is not None or batch_id is not None:
         store = _get_job_store()
         t0 = time.monotonic()
         deadline = t0 + max_wait
-        while time.monotonic() < deadline:
-            with store._lock:
-                job = store._jobs.get(job_id)
-                if job is None:
-                    return {
-                        "status": "error",
-                        "error_message": f"Unknown job: {job_id}",
-                    }
-                if job.status in ("completed", "failed", "deferred"):
-                    elapsed = int(time.monotonic() - t0)
-                    return {
-                        "status": "done",
-                        "job_id": job_id,
-                        "job_status": job.status,
+        try:
+            repository = _repository()
+            while True:
+                elapsed = int(time.monotonic() - t0)
+                if job_id is not None:
+                    envelope: dict[str, Any] = {"job_id": job_id, "waited_seconds": elapsed}
+                    if repository is not None:
+                        snapshot = repository.snapshot(job_id=job_id, deadline=deadline)
+                        row = next((row for rows in snapshot.values() for row in rows), None)
+                        if row is not None:
+                            raw, result = store.get_local_job_result(job_id)
+                            if not raw or row["state"] == "interrupted":
+                                result = json.loads(row["result"] or "null")
+                        else:
+                            result = None
+                    else:
+                        with store._lock:
+                            job = store._jobs.get(job_id)
+                            row = (
+                                {"state": job.status, "error": job.error}
+                                if job is not None
+                                and store._batches[job.batch_id].repository is None
+                                else None
+                            )
+                            result = job.result if row is not None and job is not None else None
+                    if row is None:
+                        return {"status": "error", "error_message": f"Unknown job: {job_id}"}
+                    envelope["job_status"] = row["state"]
+                    if row["state"] not in ACTIVE:
+                        return {
+                            **envelope,
+                            "status": "done",
+                            "result": result,
+                            "error": row["error"],
+                        }
+                elif batch_id is not None:
+                    status = _statuses(store, repository, [batch_id], deadline).get(batch_id)
+                    if status is None:
+                        return {"status": "error", "error_message": f"Unknown batch: {batch_id}"}
+                    envelope = {
+                        "batch_id": batch_id,
                         "waited_seconds": elapsed,
-                        "result": job.result,
+                        "batch_status": status,
                     }
-            time.sleep(5)
-        elapsed = int(time.monotonic() - t0)
-        return {
-            "status": "timeout",
-            "job_id": job_id,
-            "waited_seconds": elapsed,
-            "message": f"Job {job_id} still running after {elapsed}s",
-        }
-
-    if batch_id is not None:
-        store = _get_job_store()
-        status = store.get_batch_status(batch_id)
-        if status is None:
-            return {
-                "status": "error",
-                "error_message": f"Unknown batch: {batch_id}",
-            }
-        if status.get("all_done", False):
-            return {
-                "status": "done",
-                "batch_id": batch_id,
-                "waited_seconds": 0,
-                "batch_status": status,
-                "message": (
-                    f"Batch {batch_id} already complete. "
-                    f"Call get_completed_results('{batch_id}') to retrieve."
-                ),
-            }
-
-        t0 = time.monotonic()
-        finished = store.wait_for_batch(batch_id, timeout=float(max_wait))
-        elapsed = int(time.monotonic() - t0)
-
-        status = store.get_batch_status(batch_id)
-        if finished:
-            return {
-                "status": "done",
-                "batch_id": batch_id,
-                "waited_seconds": elapsed,
-                "batch_status": status,
-                "message": (
-                    f"Batch {batch_id} complete after {elapsed}s. "
-                    f"Call get_completed_results('{batch_id}') to retrieve."
-                ),
-            }
-        return {
-            "status": "timeout",
-            "batch_id": batch_id,
-            "waited_seconds": elapsed,
-            "batch_status": status,
-            "message": (
-                f"Batch {batch_id} still running after {elapsed}s. "
-                f"Call wait(batch_id='{batch_id}') again to keep waiting."
-            ),
-        }
+                    if status["all_done"]:
+                        return {
+                            **envelope,
+                            "status": "done",
+                            "message": f"Batch {batch_id} complete. Call get_completed_results.",
+                        }
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    message = (
+                        f"Job {job_id} still running after {elapsed}s"
+                        if job_id is not None
+                        else f"Batch {batch_id} still running after {elapsed}s. "
+                        f"Call wait(batch_id='{batch_id}') again to keep waiting."
+                    )
+                    return {**envelope, "status": "timeout", "message": message}
+                if job_id is None and batch_id is not None:
+                    with store._lock:
+                        batch = store._batches.get(batch_id)
+                    if batch is not None and not batch.done_event.is_set():
+                        batch.done_event.wait(min(0.25, left))
+                        continue
+                time.sleep(min(0.25, left))
+        except (ObservationError, OSError) as exc:
+            return _observation_error(exc)
 
     time.sleep(max_wait)
     return {

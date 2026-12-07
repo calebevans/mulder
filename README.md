@@ -63,6 +63,12 @@ With the sample capture mounted, call `scan_evidence` with these arguments.
 
 The scan opens `quickstart-demo`, identifies `smoke.pcap` as a network capture, and records its SHA-256 hash. Run a packet capture extractor to inspect the DNS query. After restarting with the same mounts, call `open_case` with the case ID. If `scan_evidence` returns `case_exists`, open the existing case or choose a new ID.
 
+### Background extraction status
+
+Servers on the same Linux host can observe a batch after opening its case. Share the writable case directory, including SQLite WAL and SHM files and the extraction lock files, across the servers or containers. Keep it on a local filesystem that supports POSIX advisory locks, and keep the case and its sidecars in place while a server uses them.
+
+The submitting server executes the jobs. If it exits before committing completion, an observer reports the unfinished jobs as interrupted. Committed evidence stays in the case and interrupted jobs require an explicit new submission to run again. Each server tracks which summaries it has returned, so a newly connected server can retrieve committed results independently.
+
 ### Evidence access and native setup
 
 Connect trusted clients. Tools run with the server user's permissions. They can read files, write case data and output files, and run forensic utilities. Clients connected to the same server process share an active case. The client controls what it sends to its model provider. Enrichment tools can send indicators to external services when called. [Client permissions](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#client-permissions)

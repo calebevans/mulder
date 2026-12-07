@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from mulder.db import CaseDB
 from mulder.orchestrator.gates import GateResult
 from mulder.orchestrator.phases import CROSS_SYSTEM
 from mulder.orchestrator.runner import Orchestrator
@@ -50,6 +51,7 @@ VARS = {"case_id": "case", "case_briefing": ""}
 
 
 def _make_orchestrator(tmp_path: Path) -> Orchestrator:
+    CaseDB.create("case", "/evidence", tmp_path).close()
     with patch("mulder.orchestrator.runner.InvestigationDashboard"):
         return Orchestrator(evidence_path="/evidence", case_id="case", db_dir=str(tmp_path))
 

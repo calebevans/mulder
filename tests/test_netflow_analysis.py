@@ -698,13 +698,20 @@ def test_batch_defers_a_timed_out_section_and_the_retry_resumes(env: Env, store:
     day_dir = str(env.tree(days=range(50, 52), strays=False))
     _raise_on(env, _SWEEP_ARGV, subprocess.TimeoutExpired(cmd="nfdump", timeout=5), times=1)
     env.monkeypatch.setattr("mulder.server.jobs.should_defer", lambda other_running: True)
-    batch = store.submit_batch(
-        [{"tool": "run_netflow_analysis", "args": {"evidence_path": day_dir, "profile_hosts": 1}}]
+    submitted = env.call(
+        "start_extraction_batch",
+        tasks=[
+            {
+                "tool": "run_netflow_analysis",
+                "args": {"evidence_path": day_dir, "profile_hosts": 1},
+            }
+        ],
     )
-    assert batch.done_event.wait(timeout=120)
-    status = store.get_batch_status(batch.batch_id)
-    assert status is not None and status["completed"] == 1 and status["failed"] == 0, status
-    (result,) = env.call("get_completed_results", batch_id=batch.batch_id)["results"]
+    batch_id = submitted["batch_id"]
+    assert store.wait_for_batch(batch_id, timeout=120)
+    status = env.call("check_extraction_status", batch_id=batch_id)
+    assert status["completed"] == 1 and status["failed"] == 0, status
+    (result,) = env.call("get_completed_results", batch_id=batch_id)["results"]
     assert result["result_status"] == "success"
     # the deferred retry resumed the partial run: its summary took the completed-run name
     partial = [n for n in _sources(env) if n.startswith(_PARTIAL)]
@@ -1092,7 +1099,7 @@ def test_batch_retry_under_low_load_resumes_a_partial_run(env: Env, store: JobSt
     assert first.get("tasks_skipped", []) == [], first
     (batch_id,) = store.batch_ids()
     assert store.wait_for_batch(batch_id, timeout=120)
-    status = store.get_batch_status(batch_id)
+    status = env.call("check_extraction_status", batch_id=batch_id)
     assert status is not None and status["failed"] == 1 and status["completed"] == 0, status
     assert [n for n in _sources(env) if n.startswith(_PARTIAL)]
     retry = env.call("start_extraction_batch", tasks=task)
@@ -1205,7 +1212,7 @@ def test_summary_registered_without_rows_is_recovered_by_a_batch_retry(
     assert first.get("tasks_skipped", []) == [], first
     (batch_id,) = store.batch_ids()
     assert store.wait_for_batch(batch_id, timeout=120)
-    status = store.get_batch_status(batch_id)
+    status = env.call("check_extraction_status", batch_id=batch_id)
     assert status is not None and status["failed"] == 1, status
     error = status["failed_jobs"][0]["error"]
     assert "disk is full" in error and "retry run_netflow_analysis" in error, error

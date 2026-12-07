@@ -23,6 +23,7 @@ def _invoke_serve(tmp_path: Path, *args: str) -> tuple[MagicMock, str]:
     """Run ``serve`` against a stub server module; return its ``mcp`` and the output."""
     fake_app = types.ModuleType("mulder.server.app")
     fake_app.init_server = MagicMock()  # type: ignore[attr-defined]
+    fake_app.get_job_store = MagicMock()  # type: ignore[attr-defined]
     fake_app.mcp = MagicMock()  # type: ignore[attr-defined]
     fake_pkg = types.ModuleType("mulder.server")
     fake_pkg.app = fake_app  # type: ignore[attr-defined]

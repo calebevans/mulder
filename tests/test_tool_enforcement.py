@@ -5,16 +5,18 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from claude_agent_sdk.types import AssistantMessage, SystemMessage, TextBlock
 
+from mulder.db import CaseDB
 from mulder.orchestrator.phases import CATALOG, CROSS_SYSTEM, EXTRACTION, REPORT
 from mulder.orchestrator.roles import _EXECUTOR_CONTROL_TOOLS, RoleRunner
 from mulder.orchestrator.runner import Orchestrator
@@ -173,11 +175,13 @@ async def test_session_with_case_id_preloads_case_in_mcp_server(tmp_path: Path) 
     orch = Orchestrator("/evidence", cwd=str(tmp_path), case_id="CASE-230")
     options = await _capture_options(orch, CATALOG.single_allowed_tools, ["Bash"])
     servers = cast("dict[str, dict[str, object]]", options.mcp_servers)
-    assert servers["mulder"]["command"] == "mulder"
-    assert servers["mulder"]["args"] == ["serve", "--case-id", "CASE-230"]
+    assert servers["mulder"]["command"] == sys.executable
+    assert servers["mulder"]["args"] == ["-m", "mulder.cli", "serve", "--case-id", "CASE-230"]
     assert servers["mulder"]["env"] == {
         "MULDER_ALLOWED_TOOLS": ",".join(CATALOG.single_allowed_tools),
         "MULDER_REPORT_RUN_ID": orch.report_run_id,
+        "MULDER_EXTRACTION_SCOPE": "",
+        "MULDER_DB_DIR": str(orch._db_dir.resolve()),
     }
     assert servers["other"] == {"command": "other-server"}
     assert options.strict_mcp_config is True
@@ -193,7 +197,9 @@ async def test_session_without_case_id_keeps_workspace_mcp_config(tmp_path: Path
     servers = cast("dict[str, dict[str, object]]", options.mcp_servers)
     assert servers["mulder"]["args"] == ["serve"]
     assert servers["mulder"]["env"] == {
-        "MULDER_ALLOWED_TOOLS": ",".join(CATALOG.single_allowed_tools)
+        "MULDER_ALLOWED_TOOLS": ",".join(CATALOG.single_allowed_tools),
+        "MULDER_EXTRACTION_SCOPE": "",
+        "MULDER_DB_DIR": str(orch._db_dir.resolve()),
     }
     assert options.strict_mcp_config is True
 
@@ -374,11 +380,11 @@ async def test_run_executor_counts_only_extraction_calls(
 
 
 @pytest.mark.asyncio()
-async def test_control_only_executor_is_retried() -> None:
+async def test_control_only_executor_is_retried(tmp_path: Path) -> None:
     """open_case + wait with no extraction call is idle; one real call is not."""
+    CaseDB.create("case", "/evidence", tmp_path).close()
     with patch("mulder.orchestrator.runner.InvestigationDashboard"):
-        orch = Orchestrator("/evidence")
-    orch._case_id = "case"
+        orch = Orchestrator("/evidence", case_id="case", db_dir=tmp_path)
     sessions = iter([["open_case", "wait"], ["open_case", "run_mmls"]])
     analyst_calls = 0
 
@@ -398,7 +404,6 @@ async def test_control_only_executor_is_retried() -> None:
         patch.object(orch._session, "execute", side_effect=mock_execute),
         patch.object(orch._roles, "run_planner", return_value=_plan("run_mmls")),
         patch.object(orch._roles, "run_analyst", side_effect=mock_analyst),
-        patch.object(orch._roles, "ensure_batches_complete", AsyncMock()),
         patch.object(orch, "_validate_phase", return_value=None),
     ):
         result = await orch._run_split_phase(EXTRACTION)
@@ -458,20 +463,17 @@ async def test_zero_tool_executor_skips_analyst_and_retries_phase() -> None:
     with patch("mulder.orchestrator.runner.InvestigationDashboard"):
         orch = Orchestrator("/evidence")
     counts, mocks = _split_phase_mocks([0, 3])
-    wait = AsyncMock()
 
     with (
         patch.object(orch._roles, "run_planner", side_effect=mocks["planner"]),
         patch.object(orch._roles, "run_executor", side_effect=mocks["executor"]),
         patch.object(orch._roles, "run_analyst", side_effect=mocks["analyst"]),
-        patch.object(orch._roles, "ensure_batches_complete", wait),
         patch.object(orch, "_validate_phase", return_value=None),
     ):
         result = await orch._run_split_phase(CROSS_SYSTEM)
 
     assert result.success
     assert counts == {"planner": 2, "executor": 2, "analyst": 1}
-    assert wait.await_count == 1
     # Failed attempt's planner + executor turns are still accounted for.
     assert result.turns_used == 2 + 3
     cast("MagicMock", orch.dashboard.log_gate_fail).assert_any_call(
