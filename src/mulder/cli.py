@@ -34,6 +34,9 @@ if TYPE_CHECKING:  # heavy imports stay inside the command bodies
     from mulder.orchestrator.types import InvestigationResult
     from mulder.report.case_report import WrittenReport
 
+#: Packaged standalone MCP configuration for clients that launch `mulder serve`.
+DEFAULT_MCP_CONFIG = Path(__file__).resolve().parent / "data" / "mcp.json"
+
 #: Choices for ``--effort`` and ``--executor-effort``, lowest first.
 _EFFORT_LEVELS: tuple[str, ...] = get_args(EffortLevel)
 

@@ -42,7 +42,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "mcp>=2.3",
+    "mcp>=2.0",
     "sqlalchemy>=2.0",
     "volatility3>=2.0",
     "detect-secrets>=1.5",

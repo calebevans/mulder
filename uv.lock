@@ -1776,7 +1776,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "lxml", marker = "extra == 'forensics'", specifier = ">=4.6" },
     { name = "markdown", specifier = ">=3.6" },
-    { name = "mcp", specifier = ">=2.3" },
+    { name = "mcp", specifier = ">=2.0" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "oletools", specifier = ">=0.60" },
     { name = "orjson", marker = "extra == 'forensics'", specifier = ">=3.9.15" },

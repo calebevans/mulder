@@ -279,3 +279,129 @@ async def test_concurrent_real_hosts_resume_and_no_tools(
             payloads += file.read_bytes()
     assert b"inherited-credential-canary" not in payloads
     assert all(key.encode() not in payloads for _, key, _ in observations.values() if key)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process ownership")
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("loopback_network")
+async def test_real_host_exits_when_investigation_owner_is_killed(tmp_path: Path) -> None:
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("the managed Claude parent-death hook is Linux-specific")
+    cli = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+    if not os.access(cli, os.X_OK):
+        pytest.skip("The pinned SDK's bundled Claude binary is unavailable")
+
+    from tests.test_managed_mcp import _until_dead
+
+    with CaseDB.create("owner-death", str(tmp_path), tmp_path):
+        pass
+    delivered = asyncio.Event()
+    release = asyncio.Event()
+    tool_id = "toolu_" + uuid4().hex
+    errors: list[Exception] = []
+
+    async def messages(request: Request) -> Response:
+        try:
+            body = await request.json()
+            recent = body["messages"][-1]["content"]
+            result = next(
+                (
+                    block
+                    for block in recent
+                    if isinstance(block, dict) and block.get("tool_use_id") == tool_id
+                ),
+                None,
+            )
+            if result is None:
+                action = {"type": "tool_use", "name": LIST, "id": tool_id, "input": {}}
+            else:
+                assert not result.get("is_error")
+                assert "owner-death" in json.dumps(result)
+                delivered.set()
+                await release.wait()
+                action = {"type": "text", "text": "fixture ended"}
+            return Response(_sse(body["model"], action), media_type="text/event-stream")
+        except Exception as exc:
+            errors.append(exc)
+            return Response(status_code=400)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        uri = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        fixture = Starlette(routes=[Route("/v1/messages", messages, methods=["POST"])])
+        server = uvicorn.Server(uvicorn.Config(fixture, log_level="error", access_log=False))
+        provider = asyncio.create_task(server.serve(sockets=[listener]))
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_CONFIG_DIR"))
+        }
+        environment.update(
+            {
+                "HOME": str(tmp_path),
+                "CLAUDE_CONFIG_DIR": str(tmp_path / "config"),
+                "ANTHROPIC_BASE_URL": uri,
+                "ANTHROPIC_API_KEY": "fixture-key",
+                "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            }
+        )
+        owner = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            """
+import asyncio
+import sys
+from pathlib import Path
+from mulder.orchestrator.display import InvestigationDashboard
+from mulder.orchestrator.managed_mcp import ManagedMCP
+from mulder.orchestrator.models import ModelConfig
+from mulder.orchestrator.session import SessionExecutor
+
+async def main():
+    root = Path(sys.argv[1])
+    owner = ManagedMCP(root, "owner-death", "fixture-run")
+    try:
+        await owner.start()
+        session = SessionExecutor(InvestigationDashboard(), ModelConfig(), str(root), {}, "low")
+        session.managed_mcp = owner
+        await session.execute(
+            "Follow the provider fixture.", "Benign tool fixture.", "claude-sonnet-4-6",
+            ["mcp__mulder__list_cases"], [], 3,
+        )
+    finally:
+        await owner.close()
+
+asyncio.run(main())
+""",
+            str(tmp_path),
+            env=environment,
+        )
+        claude_pids: list[int] = []
+        server_pids: list[int] = []
+        try:
+            await asyncio.wait_for(delivered.wait(), 45)
+            assert not errors, errors
+            for child in psutil.Process(owner.pid).children():
+                command = child.cmdline()
+                if str(cli) in command:
+                    claude_pids.append(child.pid)
+                if "mulder.server.managed" in command:
+                    server_pids.append(child.pid)
+            assert len(claude_pids) == len(server_pids) == 1
+            owner.kill()
+            await owner.wait()
+            async with asyncio.timeout(5):
+                await asyncio.gather(*(_until_dead(pid) for pid in [*claude_pids, *server_pids]))
+        finally:
+            if owner.returncode is None:
+                owner.kill()
+                await owner.wait()
+            release.set()
+            server.should_exit = True
+            await provider
+            for pid in [*claude_pids, *server_pids]:
+                await _until_dead(pid)

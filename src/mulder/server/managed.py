@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from mulder.server.managed_access import Principal, principal
-from mulder.server.managed_protocol import DRAIN_TIMEOUT, frame, receive
+from mulder.server.managed_protocol import DRAIN_TIMEOUT, KILL_GRACE, frame, receive
 
 logger = logging.getLogger(__name__)
 _REQUEST_PRINCIPAL = "mulder.invocation"
@@ -175,9 +175,18 @@ class Control:
     def stop(self) -> None:
         if not self.grants.stopping.is_set():
             self.grants.fence()
-            watchdog = threading.Timer(DRAIN_TIMEOUT, os.killpg, (os.getpgrp(), signal.SIGKILL))
+            watchdog = threading.Timer(DRAIN_TIMEOUT, self._kill_group)
             watchdog.daemon = True
             watchdog.start()
+
+    @staticmethod
+    def _kill_group() -> None:
+        group = os.getpgrp()
+        os.killpg(group, signal.SIGTERM)
+        # The leader survives SIGTERM during bootstrap and while Uvicorn
+        # drains, so it can deliver SIGKILL without a parent.
+        threading.Event().wait(KILL_GRACE)
+        os.killpg(group, signal.SIGKILL)
 
 
 async def serve(listener: socket.socket, control: Control, config: dict[str, Any]) -> None:
@@ -229,7 +238,10 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
                     logger.warning("Managed MCP could not attach its case", exc_info=True)
                     attach_error = f"{type(exc).__name__}: {exc}"
 
-            mcp.middleware.append(authorize)
+            middleware = getattr(mcp, "middleware", None)
+            if middleware is None:
+                raise RuntimeError("Managed investigations require MCP Python 2.3 or newer")
+            middleware.append(authorize)
             app = control.grants.guard(
                 mcp.streamable_http_app(host="127.0.0.1", stateless_http=True, json_response=True)
             )
@@ -265,6 +277,9 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
 
 
 def main() -> None:
+    # The startup/EOF watchdog must keep its leader alive through escalation.
+    # Uvicorn temporarily supplies its own handler once serving starts.
+    signal.signal(signal.SIGTERM, lambda *_: None)
     listener_fd, control_fd = map(int, sys.argv[1:])
     with socket.socket(fileno=listener_fd) as listener, socket.socket(fileno=control_fd) as sock:
         listener.set_inheritable(False)
