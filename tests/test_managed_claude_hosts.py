@@ -324,6 +324,7 @@ async def test_real_cli_terminates_connected_host(
                 for item in content
                 if isinstance(item, dict) and item.get("tool_use_id") == action_id
             ]
+            action: dict[str, Any]
             if results:
                 assert not results[0].get("is_error"), results
                 assert "owner-death" in json.dumps(results)
