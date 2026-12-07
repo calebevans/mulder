@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from mulder.db import CaseDB
 from mulder.orchestrator.gates import (
     GateResult,
     validate_cross_system,
@@ -156,9 +157,9 @@ class TestFollowUpCapping:
     """Analyst follow-up requests are capped at max_follow_ups."""
 
     @pytest.mark.asyncio()
-    async def test_max_follow_ups_cap(self) -> None:
-        orch = _make_orchestrator()
-        orch._case_id = "test-case"
+    async def test_max_follow_ups_cap(self, tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
+        orch = _make_orchestrator(case_id="test-case", db_dir=tmp_path)
 
         from mulder.orchestrator.phases import CROSS_SYSTEM
         from mulder.orchestrator.types import AnalystResult, ExecutionResults, Plan
@@ -233,9 +234,9 @@ class TestSinglePhaseGate:
     """Single-mode phases run gate validation after execution."""
 
     @pytest.mark.asyncio()
-    async def test_single_phase_passes_on_gate_pass(self) -> None:
-        orch = _make_orchestrator()
-        orch._case_id = "test-case"
+    async def test_single_phase_passes_on_gate_pass(self, tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
+        orch = _make_orchestrator(case_id="test-case", db_dir=tmp_path)
 
         async def mock_execute_query(**kwargs: object) -> PhaseResult:
             return PhaseResult(
@@ -261,9 +262,9 @@ class TestSinglePhaseGate:
         assert result.success
 
     @pytest.mark.asyncio()
-    async def test_single_phase_retries_on_gate_fail(self) -> None:
-        orch = _make_orchestrator()
-        orch._case_id = "test-case"
+    async def test_single_phase_retries_on_gate_fail(self, tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
+        orch = _make_orchestrator(case_id="test-case", db_dir=tmp_path)
 
         call_count = 0
 
@@ -345,9 +346,9 @@ class TestGateAfterAnalyst:
     """Gate validation runs after analyst, not after executor."""
 
     @pytest.mark.asyncio()
-    async def test_gate_runs_after_analyst_completes(self) -> None:
-        orch = _make_orchestrator()
-        orch._case_id = "test-case"
+    async def test_gate_runs_after_analyst_completes(self, tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
+        orch = _make_orchestrator(case_id="test-case", db_dir=tmp_path)
 
         from mulder.orchestrator.phases import EXTRACTION
         from mulder.orchestrator.types import AnalystResult, ExecutionResults, Plan

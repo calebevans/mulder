@@ -1,0 +1,729 @@
+"""Cross-process extraction observation using disposable synthetic cases."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import select
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from claude_agent_sdk.types import ToolResultBlock, ToolUseBlock
+
+from mulder.db import CaseDB
+from mulder.job_status import (
+    JobRepository,
+    ObservationError,
+    Producer,
+    owner_path,
+    project_result,
+    submission_scope,
+)
+from mulder.orchestrator import runner as runner_module
+from mulder.orchestrator.budget import TokenBudgetReached
+from mulder.orchestrator.errors import ExtractionBarrierError
+from mulder.orchestrator.phases import EXTRACTION
+from mulder.orchestrator.runner import Orchestrator
+from mulder.orchestrator.session import SessionExecutor
+from mulder.orchestrator.types import AnalystResult, ExecutionResults, Plan
+from mulder.server import app
+from mulder.server.helpers import current_batch_id
+from mulder.server.jobs import JobStore
+
+_FAKE_TOOL = """
+import time
+from pathlib import Path
+from mulder.cli import cli
+from mulder.server.app import _tool_dispatch_sync
+from mulder.server.helpers import tool_response, make_tool_call_id
+
+def controlled(marker: str, release: str = "") -> dict:
+    with Path(marker).open("a") as stream:
+        stream.write("called\\n")
+    deadline = time.monotonic() + 45
+    while release and not Path(release).exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("test did not release worker")
+        time.sleep(0.01)
+    response = tool_response(
+        make_tool_call_id(), "controlled", {"source": "synthetic.test"},
+        {"line_count": 1, "windows_indexed": 0}, source="synthetic.test",
+    )
+    return {**response, "source_name": "synthetic.test", "private_payload": "audit fixture"}
+
+
+_tool_dispatch_sync["controlled"] = controlled
+cli()
+"""
+
+
+class StdioServer:
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self.proc = proc
+        self.sequence = 0
+
+    def send(self, method: str, params: dict[str, Any] | None = None) -> int:
+        self.sequence += 1
+        message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message.update(id=self.sequence, params=params)
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.proc.stdin.flush()
+        return self.sequence
+
+    def receive(self, request: int) -> dict[str, Any]:
+        assert self.proc.stdout is not None
+        deadline = time.monotonic() + 30
+        while True:
+            assert select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[
+                0
+            ], "stdio MCP request timed out"
+            line = self.proc.stdout.readline()
+            assert line, f"server {self.proc.pid} closed stdout"
+            response = json.loads(line)
+            if response.get("id") == request:
+                assert "error" not in response, response
+                result: dict[str, Any] = response["result"]
+                return result
+
+    def tool(self, name: str, **arguments: Any) -> dict[str, Any]:
+        return self.receive_tool(self.send("tools/call", {"name": name, "arguments": arguments}))
+
+    def receive_tool(self, request: int) -> dict[str, Any]:
+        response = self.receive(request)
+        assert not response.get("isError"), response
+        data: dict[str, Any] = response.get("structuredContent") or json.loads(
+            response["content"][0]["text"]
+        )
+        return data
+
+
+@contextmanager
+def _server(
+    root: Path, case: str, run: str = "", scope: str = "", *, producer: bool = False
+) -> Iterator[StdioServer]:
+    command = (
+        [sys.executable, "-c", _FAKE_TOOL]
+        if producer
+        else [
+            sys.executable,
+            "-m",
+            "mulder.cli",
+        ]
+    )
+    command += [
+        "serve",
+        "--case-id",
+        case,
+        "--db-dir",
+        str(root),
+        "--workers",
+        "1",
+        "--mem-limit",
+        "0",
+        "--cpu-limit",
+        "0",
+    ]
+    env = {
+        **os.environ,
+        "MULDER_REPORT_RUN_ID": run,
+        "MULDER_EXTRACTION_SCOPE": scope,
+        "MULDER_CASE_ID": "",
+    }
+    env.pop("MULDER_ALLOWED_TOOLS", None)
+    with (
+        (root / "stdio.log").open("a") as log,
+        subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+            env=env,
+        ) as proc,
+    ):
+        server = StdioServer(proc)
+        try:
+            init = server.send(
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "case-job-test", "version": "1"},
+                },
+            )
+            assert server.receive(init)["serverInfo"]["name"] == "Mulder"
+            server.send("notifications/initialized")
+            yield server
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def _task(marker: Path, release: Path | None = None) -> dict[str, Any]:
+    return {
+        "tool": "controlled",
+        "args": {"marker": str(marker), "release": str(release) if release else ""},
+    }
+
+
+def _until_written(path: Path) -> None:
+    end = time.monotonic() + 15
+    while not path.is_file() and time.monotonic() < end:
+        time.sleep(0.01)
+    assert path.is_file(), path
+
+
+def test_two_stdio_producers_and_observers(tmp_path: Path) -> None:
+    for case in ("case", "other"):
+        CaseDB.create(case, "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    release = tmp_path / "allow-completion"
+    marker = tmp_path / "started"
+    with (
+        _server(tmp_path, "case", "run", "scope", producer=True) as producer,
+        _server(tmp_path, "case", "run") as consumer,
+        _server(tmp_path, "case", "foreign") as foreign,
+    ):
+        assert producer.proc.pid != consumer.proc.pid
+        accepted = producer.tool("start_extraction_batch", tasks=[_task(marker, release)])
+        assert accepted["status"] == "submitted", accepted
+        batch = accepted["batch_id"]
+        _until_written(marker)
+        [row] = repo.snapshot([batch])[batch]
+        job = row["job_id"]
+        assert producer.tool("check_extraction_status", batch_id=batch)["running"] == 1
+        assert consumer.tool("check_extraction_status", batch_id=batch)["running"] == 1
+        assert producer.tool("open_case", case_id="other")["status"] == "error"
+        for reader in (foreign, consumer):
+            if reader is consumer:
+                assert reader.tool("open_case", case_id="other")["case_id"] == "other"
+            assert reader.tool("check_extraction_status", batch_id=batch)["status"] == "error"
+            assert reader.tool("wait", job_id=job)["error_message"].startswith("Unknown job")
+            assert reader.tool("get_completed_results", batch_id=batch)["status"] == "error"
+        assert consumer.tool("open_case", case_id="case")["case_id"] == "case"
+        partial = consumer.tool("wait_all", batch_ids=[batch, batch, "missing"])
+        assert not partial["all_done"] and partial["status"] == "error"
+        assert list(partial["batch_results"]) == [batch]
+        timeout = consumer.tool("wait", job_id=job, seconds=1)
+        assert timeout["status"] == "timeout", timeout
+        assert consumer.tool("check_extraction_status", batch_id=batch)["interrupted"] == 0
+
+        request = consumer.send(
+            "tools/call",
+            {"name": "wait_all", "arguments": {"batch_ids": [batch], "poll_interval": 1}},
+        )
+        release.touch()
+        done = consumer.receive_tool(request)
+        assert done["all_done"] and done["all_succeeded"], done
+        assert consumer.tool("wait", batch_id=batch)["status"] == "done"
+        observed = consumer.tool("wait", job_id=job)["result"]
+        local = producer.tool("wait", job_id=job)["result"]
+        assert observed["result_projected"] and "private_payload" not in observed
+        assert local["private_payload"] == "audit fixture"
+        for reader in (consumer, producer):
+            filtered = reader.tool("get_completed_results", batch_id=batch, tool_names=["other"])
+            assert filtered["results_returned"] == 0
+            response = reader.tool("get_completed_results", batch_id=batch)
+            [result] = response["results"]
+            assert result["source"] == result["source_name"] == "synthetic.test"
+            assert result["line_count"] == 1 and result["result_status"] == "success"
+            assert result["tool_call_id"] == observed["tool_call_id"]
+            assert reader.tool("get_completed_results", batch_id=batch)["results_returned"] == 0
+        audit = [
+            json.loads(line) for line in (tmp_path / "case.audit.jsonl").read_text().splitlines()
+        ]
+        assert any(
+            entry.get("batch_id") == batch
+            and entry.get("tool_call_id") == observed["tool_call_id"]
+            for entry in audit
+        )
+        assert any(entry.get("sub_calls") == [observed["tool_call_id"]] for entry in audit)
+        started = tmp_path / "eof-started"
+        eof_release = tmp_path / "eof-release"
+        eof_batch = producer.tool("start_extraction_batch", tasks=[_task(started, eof_release)])
+        _until_written(started)
+        assert producer.proc.stdin is not None
+        producer.proc.stdin.close()
+        assert producer.proc.poll() is None
+        eof_release.touch()
+        assert producer.proc.wait(timeout=20) == 0
+        assert consumer.tool("wait", batch_id=eof_batch["batch_id"])["batch_status"][
+            "all_succeeded"
+        ]
+
+    with _server(tmp_path, "case") as reopened:
+        assert reopened.tool("wait", batch_id=batch)["status"] == "done"
+        assert reopened.tool("get_completed_results", batch_id=batch)["results_returned"] == 1
+
+
+def test_killed_producer_interrupts_only_unfinished_jobs(tmp_path: Path) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    success, active, queued = (tmp_path / name for name in ("success", "active", "queued"))
+    with _server(tmp_path, "case", "run", "scope", producer=True) as producer:
+        submitted = producer.tool(
+            "start_extraction_batch",
+            tasks=[
+                _task(success),
+                _task(active, tmp_path / "never"),
+                _task(queued),
+            ],
+        )
+        batch = submitted["batch_id"]
+        _until_written(active)
+        rows = repo.snapshot([batch])[batch]
+        assert [row["state"] for row in rows] == ["completed", "running", "pending"]
+        lock = owner_path(repo.path, rows[1]["owner"])
+        moved = lock.with_suffix(".hidden")
+        lock.rename(moved)
+        try:
+            with pytest.raises(ObservationError, match="Cannot verify extraction producer"):
+                repo.snapshot([batch])
+        finally:
+            moved.rename(lock)
+        assert repo.snapshot([batch])[batch][1]["state"] == "running"
+        producer.proc.kill()
+        producer.proc.wait(timeout=10)
+    with _server(tmp_path, "case", "run") as consumer:
+        response = consumer.tool("wait_all", batch_ids=[batch])
+        assert response["all_done"] and not response["all_succeeded"]
+        status = response["batch_results"][batch]
+        assert (status["completed"], status["failed"], status["interrupted"]) == (1, 2, 2)
+        assert consumer.tool("get_completed_results", batch_id=batch)["results_returned"] == 1
+    assert success.read_text() == active.read_text() == "called\n"
+    assert not queued.exists()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_runner_orders_analyst_after_committed_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    runner = Orchestrator("synthetic fixture", case_id="case", db_dir=tmp_path)
+    repo = JobRepository(tmp_path / "case.db", "case", runner.report_run_id)
+    producer = Producer(repo.path)
+    batch, job = "bg_registered", "job_registered"
+    observed = asyncio.Event()
+    finish = threading.Event()
+    history: list[str] = []
+    snapshot = JobRepository.snapshot
+
+    def note_probe(self: JobRepository, *args: Any, **kwargs: Any) -> Any:
+        rows = snapshot(self, *args, **kwargs)
+        if kwargs.get("deadline") is not None:
+            finish.set()
+        return rows
+
+    async def executor(*args: Any, **kwargs: Any) -> ExecutionResults:
+        assert (scope := submission_scope.get())
+        repo.register(batch, producer.token, scope, "tc_submission", [(job, "controlled")])
+        assert repo.transition(
+            batch,
+            job,
+            producer.token,
+            "pending",
+            0,
+            state="running",
+            attempt=1,
+            started_at=time.time(),
+        )
+        observed.set()
+        # SDK transport lost the response and counted no extraction calls.
+        return ExecutionResults("plan", [], 0, False)
+
+    async def analyst(*args: Any, **kwargs: Any) -> AnalystResult:
+        assert history == ["committed"]
+        assert args[2].coverage_gaps[0]["job_id"] == job
+        history.append("analyst")
+        return AnalystResult(1, None, [], 1)
+
+    monkeypatch.setattr(JobRepository, "snapshot", note_probe)
+    monkeypatch.setattr(
+        runner._roles,
+        "run_planner",
+        AsyncMock(
+            return_value=Plan(
+                "plan",
+                [{"tool": "controlled"}],
+                [],
+                [],
+                "",
+                0,
+            )
+        ),
+    )
+    monkeypatch.setattr(runner._roles, "run_executor", executor)
+    monkeypatch.setattr(runner._roles, "run_analyst", analyst)
+    monkeypatch.setattr(runner, "_validate_phase", AsyncMock(return_value=None))
+    utility = AsyncMock(side_effect=AssertionError("no utility model query"))
+    monkeypatch.setattr(runner._session, "execute_utility", utility)
+    pending = asyncio.create_task(runner._run_split_phase(EXTRACTION))
+    try:
+        await asyncio.wait_for(observed.wait(), 5)
+        assert await asyncio.to_thread(finish.wait, 5)
+        assert not pending.done()
+        if interrupted:
+            producer.close()
+            with pytest.raises(ExtractionBarrierError, match="interrupted"):
+                await pending
+            assert history == []
+        else:
+            assert repo.transition(
+                batch,
+                job,
+                producer.token,
+                "running",
+                1,
+                state="failed",
+                error="synthetic failure",
+                finished_at=time.time(),
+            )
+            history.append("committed")
+            assert (await pending).success
+            assert history == ["committed", "analyst"]
+        utility.assert_not_awaited()
+    finally:
+        if not interrupted:
+            producer.close()
+        if not pending.done():
+            pending.cancel()
+
+
+def test_seal_and_registration_and_old_case_migration(tmp_path: Path) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    with repo.transaction(write=True) as conn:
+        for table in ("extraction_jobs", "extraction_batches", "extraction_scopes"):
+            conn.exec_driver_sql(f"DROP TABLE {table}")
+
+    start = threading.Barrier(2)
+
+    def open_case() -> None:
+        start.wait(timeout=5)
+        CaseDB.open("case", tmp_path).close()
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(open_case) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=10)
+
+    producer = Producer(repo.path)
+    try:
+        assert repo.seal("empty", time.monotonic() + 5) == set()
+        with pytest.raises(ObservationError, match="sealed"):
+            repo.register("bg_late", producer.token, "empty", "tc_late", [("job_late", "fake")])
+        assert repo.snapshot(["bg_late"]) == {}
+        repo.register("bg_ok", producer.token, "open", "tc_ok", [("job_ok", "fake")])
+        assert repo.seal("open", time.monotonic() + 5) == {"bg_ok"}
+        assert not repo.transition(
+            "bg_ok", "job_ok", producer.token, "running", 2, state="completed"
+        )
+    finally:
+        producer.close()
+
+
+def test_replacement_protects_zero_source_history_and_rejects_stale_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(app, "_cfg", app.ServerConfig(db_dir=tmp_path))
+    monkeypatch.setattr(app, "_ctx", None)
+    monkeypatch.setattr(app, "_job_store", None)
+    with CaseDB.create("case", "synthetic fixture", tmp_path) as db:
+        stale = JobRepository(db.db_path, "case", "run", db.file_identity, db.generation)
+    try:
+        assert isinstance(app.create_case("case", "replacement", replace=True), app.ServerContext)
+        with pytest.raises(ObservationError, match="Reopen the case"):
+            stale.seal("old", time.monotonic() + 2)
+        repo = JobRepository(stale.path, "case", "run")
+        assert not repo.seal("empty", time.monotonic() + 2)
+        response = app.create_case("case", "discarded", replace=True)
+        assert isinstance(response, dict) and response["status"] == "case_exists"
+        assert response["evidence_root"] == "replacement" and response["source_count"] == 0
+    finally:
+        app._close_current_ctx()
+
+
+def test_sqlite_busy_deadline_and_registration_before_enqueue(
+    tmp_path: Path,
+) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    producer = Producer(repo.path)
+    repo.register("bg_lost", producer.token, "scope", "tc", [("job_lost", "fake")])
+    producer.close()
+    with sqlite3.connect(repo.path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        start = time.monotonic()
+        with pytest.raises(ObservationError, match="locked"):
+            repo.snapshot(["bg_lost"], deadline=start + 0.04)
+        assert time.monotonic() - start < 1
+        assert repo.snapshot(["bg_lost"], reconcile=False)["bg_lost"][0]["state"] == "pending"
+    assert repo.snapshot(["bg_lost"])["bg_lost"][0]["state"] == "interrupted"
+
+
+def test_partial_enqueue_and_failed_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    invoked: list[str] = []
+
+    def controlled(name: str) -> dict[str, str]:
+        invoked.append(name)
+        return {"source": "synthetic"}
+
+    monkeypatch.setattr(app, "wait_for_resources", lambda tool: None)
+    store = JobStore(1, {"controlled": controlled})
+    original_submit = store._executor.submit
+    calls = 0
+
+    def fail_second(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("synthetic scheduler failure")
+        return original_submit(*args, **kwargs)
+
+    monkeypatch.setattr(store._executor, "submit", fail_second)
+    tasks = [{"tool": "controlled", "args": {"name": name}} for name in ("one", "two", "three")]
+    try:
+        assert repo.seal("sealed", time.monotonic() + 2) == set()
+        with pytest.raises(ObservationError, match="sealed"):
+            store.submit_batch(tasks, repository=repo, scope="sealed")
+        assert not store.batch_ids() and calls == 0
+        batch = store.submit_batch(tasks, repository=repo, scope="accept")
+        assert store.wait_for_batch(batch.batch_id, 10)
+        rows = repo.snapshot([batch.batch_id])[batch.batch_id]
+        assert [row["state"] for row in rows] == ["completed", "failed", "failed"]
+        assert invoked == ["one"]
+        assert "scheduler failure" in rows[1]["error"]
+    finally:
+        store.shutdown(wait=True)
+
+
+def test_projection_preserves_ids_and_bounds_encoded_metadata() -> None:
+    projection = project_result(
+        {
+            "source": "α" * 16384,
+            "source_name": "synthetic source",
+            "tool_call_id": "tc_citation",
+            "windows_indexed": 3,
+            "citation_ids": ["tc_second"],
+            "error_message": float("nan"),
+            "raw": {"file_contents": "this has no place in a status DB"},
+        }
+    )
+    assert len(projection.encode()) <= 16384
+    assert json.loads(projection) == {
+        "result_projected": True,
+        "omitted_identifiers": ["source"],
+        "result_truncated": True,
+        "source_name": "synthetic source",
+        "tool_call_id": "tc_citation",
+        "windows_indexed": 3,
+        "citation_ids": ["tc_second"],
+    }
+
+
+def test_sdk_attestation_requires_the_corresponding_successful_submit_call() -> None:
+    from types import SimpleNamespace
+
+    seen: set[str] = set()
+    pending: set[str] = set()
+    calls = [
+        ToolUseBlock("submit", "mcp__mulder__start_extraction_batch", {}),
+        ToolUseBlock("wrong", "mcp__mulder__wait_all", {}),
+        ToolUseBlock("skipped", "mcp__mulder__start_extraction_batch", {}),
+        ToolUseBlock("error", "mcp__mulder__start_extraction_batch", {}),
+        ToolUseBlock("malformed", "mcp__mulder__start_extraction_batch", {}),
+    ]
+    payload = '{"status":"submitted","batch_id":"bg_registered"}'
+    replies = [
+        ToolResultBlock("submit", [{"type": "text", "text": payload}], False),
+        ToolResultBlock("wrong", payload.replace("registered", "foreign"), False),
+        ToolResultBlock("skipped", '{"status":"all_skipped","batch_id":"bg_skipped"}', False),
+        ToolResultBlock("error", payload.replace("registered", "error"), True),
+        ToolResultBlock("malformed", "model text bg_fake", False),
+    ]
+    for content in (calls, replies):
+        SessionExecutor._extract_batch_ids_from_message(
+            SimpleNamespace(content=content),
+            seen,
+            pending,
+        )
+    assert seen == {"bg_registered"}
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("mode", ["attestation", "timeout", "db_error", "budget"])
+async def test_incomplete_scope_stops_before_analyst(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    runner = Orchestrator("synthetic fixture", case_id="case", db_dir=tmp_path)
+    repo = JobRepository(tmp_path / "case.db", "case", runner.report_run_id)
+    producer = Producer(repo.path)
+    attempts = 0
+
+    async def executor(*args: Any, **kwargs: Any) -> ExecutionResults:
+        nonlocal attempts
+        attempts += 1
+        if mode == "attestation":
+            return ExecutionResults("plan", [], 0, False, batch_ids={"bg_unknown"})
+        repo.register(
+            "bg_work", producer.token, submission_scope.get(), "tc", [("job_work", "tool")]
+        )
+        if mode == "db_error":
+            owner_path(repo.path, producer.token).unlink()
+        if mode == "budget":
+            raise TokenBudgetReached("synthetic budget stop")
+        return ExecutionResults("plan", [], 0, False)
+
+    analyst = AsyncMock()
+    monkeypatch.setattr(runner_module, "_EXTRACTION_WAIT_SECONDS", 0.08)
+    monkeypatch.setattr(
+        runner._roles,
+        "run_planner",
+        AsyncMock(
+            return_value=Plan(
+                "plan",
+                [{"tool": "controlled"}],
+                [],
+                [],
+                "",
+                0,
+            )
+        ),
+    )
+    monkeypatch.setattr(runner._roles, "run_executor", executor)
+    monkeypatch.setattr(runner._roles, "run_analyst", analyst)
+    expected = {
+        "attestation": "outside this scope",
+        "db_error": "Cannot verify",
+        "timeout": "timed out",
+        "budget": "timed out",
+    }
+    try:
+        with pytest.raises(ExtractionBarrierError, match=expected[mode]):
+            await runner._run_split_phase(EXTRACTION)
+        analyst.assert_not_awaited()
+        assert attempts == 1
+    finally:
+        producer.close()
+
+
+@pytest.mark.asyncio()
+async def test_concurrent_invocations_seal_distinct_scopes(tmp_path: Path) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    runner = Orchestrator("synthetic fixture", case_id="case", db_dir=tmp_path)
+    repo = JobRepository(tmp_path / "case.db", "case", runner.report_run_id)
+    ready = asyncio.Event()
+    scopes: dict[str, str] = {}
+    producer = Producer(repo.path)
+
+    async def execute(label: str) -> ExecutionResults:
+        scopes[label] = submission_scope.get()
+        if len(scopes) == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 5)
+        assert submission_scope.get() == scopes[label]
+        if label == "has-work":
+            repo.register("bg_work", producer.token, scopes[label], "tc", [("job_work", "fake")])
+            assert repo.transition(
+                "bg_work", "job_work", producer.token, "pending", 0, state="running", attempt=1
+            )
+            assert repo.transition(
+                "bg_work", "job_work", producer.token, "running", 1, state="completed"
+            )
+        return ExecutionResults(label, [], 0, False)
+
+    try:
+        work, empty = await asyncio.gather(
+            runner._run_scoped_producer(lambda: execute("has-work")),
+            runner._run_scoped_producer(lambda: execute("empty")),
+        )
+        assert len(set(scopes.values())) == 2 and not submission_scope.get()
+        assert work.tool_calls == 1 and empty.tool_calls == 0
+        for scope in scopes.values():
+            with pytest.raises(ObservationError, match="sealed"):
+                repo.register("bg_late", producer.token, scope, "tc", [("job_late", "fake")])
+    finally:
+        producer.close()
+
+
+def test_persistence_failure_leaves_live_job_unresolved_without_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    original = repo.transition
+    calls: list[str] = []
+
+    def reject_terminal(*args: Any, **values: Any) -> bool:
+        if values["state"] == "completed":
+            raise ObservationError("synthetic terminal write failure")
+        return original(*args, **values)
+
+    def controlled() -> dict[str, str]:
+        calls.append("ran")
+        return {"status": "success"}
+
+    monkeypatch.setattr(repo, "transition", reject_terminal)
+    monkeypatch.setattr(app, "wait_for_resources", lambda tool: None)
+    store = JobStore(1, {"controlled": controlled})
+    try:
+        batch = store.submit_batch([{"tool": "controlled"}], repository=repo, scope="scope")
+        assert store.wait_for_batch(batch.batch_id, timeout=5)
+        assert repo.snapshot([batch.batch_id])[batch.batch_id][0]["state"] == "running"
+        assert calls == ["ran"]
+    finally:
+        store.shutdown(wait=True)
+    assert repo.snapshot([batch.batch_id])[batch.batch_id][0]["state"] == "interrupted"
+    assert calls == ["ran"]
+
+
+def test_deferred_retry_drains_on_shutdown_in_original_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case", "run")
+    context: ContextVar[str] = ContextVar("submission_context", default="missing")
+    seen: list[tuple[str, str | None]] = []
+
+    def controlled() -> dict[str, str]:
+        seen.append((context.get(), current_batch_id.get()))
+        context.set("changed inside tool")
+        if len(seen) == 1:
+            return {"status": "error", "error_type": "timeout"}
+        return {"status": "success"}
+
+    monkeypatch.setattr(app, "wait_for_resources", lambda tool: None)
+    monkeypatch.setattr("mulder.server.jobs.should_defer", lambda others: True)
+    store = JobStore(1, {"controlled": controlled})
+    token = context.set("original")
+    try:
+        batch = store.submit_batch([{"tool": "controlled"}], repository=repo, scope="scope")
+    finally:
+        context.reset(token)
+        store.shutdown(wait=True)
+    [row] = repo.snapshot([batch.batch_id])[batch.batch_id]
+    assert seen == [("original", batch.batch_id)] * 2
+    assert (row["state"], row["attempt"]) == ("completed", 2)

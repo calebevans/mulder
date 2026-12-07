@@ -137,7 +137,7 @@ def serve(
 
     With --case-id, pre-loads that case so analysis tools work immediately.
     """
-    from mulder.server.app import init_server
+    from mulder.server.app import get_job_store, init_server
     from mulder.server.app import mcp as mcp_server
 
     db_dir_path = Path(db_dir).expanduser()
@@ -195,4 +195,7 @@ def serve(
         logging.getLogger(__name__).warning(warning)
         mcp_server.run(transport="streamable-http", host=host)
     else:
-        mcp_server.run(transport="stdio")
+        try:
+            mcp_server.run(transport="stdio")
+        finally:
+            get_job_store().shutdown(wait=True)

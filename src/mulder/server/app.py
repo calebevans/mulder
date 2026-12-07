@@ -23,6 +23,8 @@ from mulder import __version__
 from mulder.audit import AuditLog
 from mulder.db import CaseDB
 from mulder.index.correlator import Correlator
+from mulder.job_status import SCOPE_ENV, JobRepository, case_lifecycle
+from mulder.report.provenance import RUN_ID_ENV
 from mulder.server.jobs import JobStore, fill_case_id, validate_tool_args
 from mulder.server.tool_access import EXECUTORS, UNTHROTTLED, may_dispatch, tool_access
 
@@ -269,6 +271,9 @@ class ServerConfig:
     max_workers: int = 8
     mem_percent_limit: float = 90.0
     cpu_percent_limit: float = 90.0
+    run_id: str = ""
+    scope: str = ""
+    intended_case: str | None = None
 
 
 @dataclass
@@ -399,6 +404,9 @@ def init_server(
         max_workers=max_workers,
         mem_percent_limit=mem_percent_limit,
         cpu_percent_limit=cpu_percent_limit,
+        run_id=os.environ.get(RUN_ID_ENV, ""),
+        scope=os.environ.get(SCOPE_ENV, ""),
+        intended_case=case_id or os.environ.get("MULDER_CASE_ID"),
     )
 
     _tool_limiter = anyio.CapacityLimiter(max_workers)
@@ -438,14 +446,11 @@ def _seed_psutil() -> None:
 
 def _refuse_case_switch() -> None:
     """Reject a switch with active calls or jobs. Requires ``_ctx_lock``."""
-    if _job_store is not None:
-        for batch_id in _job_store.batch_ids():
-            status = _job_store.get_batch_status(batch_id)
-            if status and not status.get("all_done"):
-                raise RuntimeError(
-                    f"Cannot switch cases: batch {batch_id} still has "
-                    f"active jobs. Wait for completion or call wait(batch_id)."
-                )
+    if _job_store is not None and (batch_id := _job_store.active_batch_id()):
+        raise RuntimeError(
+            f"Cannot switch cases: batch {batch_id} still has active jobs. "
+            "Wait for completion or call wait(batch_id)."
+        )
     others = len(_case_tool_calls - {_current_call.get()})
     if others:
         where = " on the open case" if _ctx is not None else ""
@@ -482,21 +487,21 @@ def _close_current_ctx() -> None:
     """Close the current case context if one is active."""
     global _ctx  # noqa: PLW0603
     with _ctx_lock:
-        if _ctx is None:
-            return
-        if _ctx.db is not None:
-            try:
-                _ctx.db.close()
-            except Exception:
-                logger.warning("Error closing case DB", exc_info=True)
-        _ctx = None
+        old_ctx, _ctx = _ctx, None
+    if _job_store is not None:
+        _job_store.release_producer()
+    if old_ctx is not None:
+        try:
+            old_ctx.db.close()
+        except Exception:
+            logger.warning("Error closing case DB", exc_info=True)
 
 
 def _build_context(case_id: str, db: CaseDB) -> ServerContext:
     """Build a ServerContext from a CaseDB."""
     global _ctx  # noqa: PLW0603
 
-    from mulder.report.provenance import RUN_ID_ENV, UNATTEMPTED
+    from mulder.report.provenance import UNATTEMPTED
 
     run_id = os.environ.get(RUN_ID_ENV, "")
     if run_id:
@@ -543,8 +548,16 @@ def load_case(case_id: str) -> ServerContext:
     with _ctx_lock:
         old_ctx = _ctx
 
-    new_db = CaseDB.open(case_id, cfg.db_dir)
-    new_ctx = _build_context(case_id, new_db)
+    db_path = cfg.db_dir / f"{case_id}.db"
+    with case_lifecycle(db_path):
+        new_db = CaseDB.open(case_id, cfg.db_dir)
+    try:
+        new_ctx = _build_context(case_id, new_db)
+    except BaseException:
+        new_db.close()
+        raise
+    if _job_store is not None:
+        _job_store.release_producer()
 
     if old_ctx is not None and old_ctx.db is not None:
         try:
@@ -571,15 +584,31 @@ def _try_open_existing(
     # ``existing`` is handed to _build_context on the success paths, which
     # takes ownership of it. It is only orphaned when the open succeeded and a
     # query on it then raised, so that is the case this pre-binding covers.
+    if replace and (db_dir / f"{case_id}.db").stat().st_size == 0:
+        return None
+
     existing = None
     try:
         existing = CaseDB.open(case_id, db_dir)
         meta = existing.get_case_metadata()
         source_count = existing.get_source_count()
+        has_jobs = (
+            replace
+            and JobRepository(
+                existing.db_path, case_id, identity=existing.file_identity
+            ).has_history()
+        )
     except Exception as exc:
         if existing is not None:
             existing.close()
-        if not replace:
+        import sqlite3
+
+        original = getattr(exc, "orig", exc)
+        repairable = getattr(original, "sqlite_errorcode", None) in (
+            sqlite3.SQLITE_NOTADB,
+            sqlite3.SQLITE_CORRUPT,
+        )
+        if not replace or not repairable:
             logger.exception("Failed to open existing case '%s'", case_id)
             from mulder.server.helpers import error_response, make_tool_call_id
 
@@ -620,7 +649,7 @@ def _try_open_existing(
             ),
         }
 
-    if not replace:
+    if not replace or has_jobs:
         _build_context(case_id, existing)
         return {
             "status": "case_exists",
@@ -682,22 +711,24 @@ def create_case(
     cfg = get_cfg()
 
     db_file = cfg.db_dir / f"{case_id}.db"
-    if db_file.exists():
-        existing = _try_open_existing(case_id, evidence_root, replace, cfg.db_dir)
-        if existing is not None:
-            return existing
+    cfg.db_dir.mkdir(parents=True, exist_ok=True)
+    with case_lifecycle(db_file):
+        if db_file.exists():
+            existing = _try_open_existing(case_id, evidence_root, replace, cfg.db_dir)
+            if existing is not None:
+                return existing
 
-    if db_file.exists():
-        db_file.unlink()
-        for suffix in (".audit.jsonl", ".plaso"):
-            sidecar = cfg.db_dir / f"{case_id}{suffix}"
-            if sidecar.exists():
-                sidecar.unlink()
+        if db_file.exists():
+            db_file.unlink()
+            for suffix in (".audit.jsonl", ".plaso"):
+                sidecar = cfg.db_dir / f"{case_id}{suffix}"
+                if sidecar.exists():
+                    sidecar.unlink()
 
-    logger.info("Creating empty case database for '%s' ...", case_id)
+        logger.info("Creating empty case database for '%s' ...", case_id)
 
-    db = CaseDB.create(case_id, evidence_root, cfg.db_dir)
-    return _build_context(case_id, db)
+        db = CaseDB.create(case_id, evidence_root, cfg.db_dir)
+        return _build_context(case_id, db)
 
 
 _PARALLEL_TEXT_CAP = 500

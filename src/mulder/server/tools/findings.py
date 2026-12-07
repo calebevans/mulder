@@ -727,18 +727,12 @@ def finalize_report() -> dict[str, object]:
             store = get_job_store()
         except RuntimeError:
             store = None
-        if store is not None:
-            for batch_id in store.batch_ids():
-                status = store.get_batch_status(batch_id)
-                if status and not status.get("all_done", False):
-                    running = status.get("running", 0)
-                    pending = status.get("pending", 0)
-                    return refuse(
-                        f"Cannot finalize: batch {batch_id} still has "
-                        f"{running} running and {pending} pending jobs. "
-                        f"Call check_extraction_status('{batch_id}') and "
-                        f"get_completed_results('{batch_id}') first."
-                    )
+        if store is not None and (batch_id := store.active_batch_id()):
+            return refuse(
+                f"Cannot finalize: batch {batch_id} still has active jobs. "
+                f"Call check_extraction_status('{batch_id}') and "
+                f"get_completed_results('{batch_id}') first."
+            )
 
         revisions = db.report_revisions()
         snapshot, findings_revision, narrative_revision = revisions

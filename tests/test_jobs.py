@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from mulder.db import CaseDB
 from mulder.server.jobs import (
     JobStore,
     _extract_error_detail,
@@ -490,7 +491,9 @@ class TestBatchFillsCaseId:
     """start_extraction_batch fills case_id from the open case instead of rejecting."""
 
     @patch("mulder.server.app.wait_for_resources", return_value=None)
-    def test_omitted_case_id_filled_and_task_runs(self, _mock_wait: object) -> None:
+    def test_omitted_case_id_filled_and_task_runs(
+        self, _mock_wait: object, tmp_case_db: CaseDB
+    ) -> None:
         from mulder.server import app
         from mulder.server.tools import jobs as job_tools
 
@@ -501,10 +504,12 @@ class TestBatchFillsCaseId:
         }
         store = JobStore(max_workers=2, tool_dispatch=dispatch)
         _case_calls.clear()
+        ctx = SimpleNamespace(case_id="test-case", db=tmp_case_db, audit=MagicMock())
         with (
             patch("mulder.server.app._tool_dispatch_sync", dispatch),
             patch("mulder.server.app.get_job_store", return_value=store),
-            patch("mulder.server.app._ctx", _open_case("case-1")),
+            patch("mulder.server.app._ctx", ctx),
+            patch("mulder.server.app._cfg", app.ServerConfig(db_dir=tmp_case_db.db_path.parent)),
             patch("mulder.server.tools.jobs.tool_already_indexed", return_value=None),
         ):
             result = start_extraction_batch(
@@ -516,17 +521,17 @@ class TestBatchFillsCaseId:
             )
             assert store.wait_for_batch(result["batch_id"], timeout=5.0)
         assert result["status"] == "submitted"
-        assert "tasks_rejected" not in result
+        assert result["tasks_rejected"][0]["error"] == "case_id must match the open case"
         assert [t["args_summary"] for t in result["tasks_submitted"]] == [
-            ["image_path", "case_id"],
             ["image_path", "case_id"],
             ["target_path"],
         ]
-        status = store.get_batch_status(result["batch_id"])
-        assert status is not None and status["completed"] == 3 and status["failed"] == 0
+        from mulder.job_status import JobRepository
+
+        repo = JobRepository(tmp_case_db.db_path, "test-case")
+        assert len(repo.snapshot([result["batch_id"]])[result["batch_id"]]) == 2
         assert sorted(_case_calls, key=str) == [
-            {"case_id": "case-1", "image_path": "/a"},
-            {"case_id": "explicit", "image_path": "/b"},
+            {"case_id": "test-case", "image_path": "/a"},
         ]
         store.shutdown(wait=True)
 

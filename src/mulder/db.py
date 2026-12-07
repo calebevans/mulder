@@ -334,9 +334,9 @@ def _make_engine(db_path: Path) -> Engine:
     def _set_sqlite_pragmas(dbapi_conn: Any, connection_record: Any) -> None:
         """Set WAL mode, foreign keys, and busy timeout on each new connection."""
         cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.close()
 
     return engine
@@ -570,6 +570,8 @@ class CaseDB:
         self._engine = _make_engine(db_path)
         self._wq = _WriteQueue()
         self._case_id_cache: str | None = None
+        self.file_identity: tuple[int, int] | None = None
+        self.generation: str | None = None
 
     @classmethod
     def create(
@@ -584,32 +586,42 @@ class CaseDB:
         db_dir.mkdir(parents=True, exist_ok=True)
         db_path = db_dir / f"{case_id}.db"
 
-        db = cls(db_path)
-        metadata.create_all(db._engine)
+        from mulder.job_status import migrate
 
-        with db._engine.begin() as conn:
-            conn.execute(text(_FTS_CREATE))
-            conn.execute(text(_IX_WINDOWS_SOURCE_LINE))
-            for statement in _LOG_TABLES_CREATE:
-                conn.execute(text(statement))
-            _install_report_revisions(conn)
-            now = datetime.now(UTC).isoformat()
-            conn.execute(
-                insert(case_metadata_t).values(
-                    case_id=case_id,
-                    ingested_at=now,
-                    evidence_root=evidence_root,
-                    extractor_versions=json.dumps({}),
+        db = cls(db_path)
+        try:
+            metadata.create_all(db._engine)
+
+            with db._engine.begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                migrate(conn)
+                conn.execute(text(_FTS_CREATE))
+                conn.execute(text(_IX_WINDOWS_SOURCE_LINE))
+                for statement in _LOG_TABLES_CREATE:
+                    conn.execute(text(statement))
+                _install_report_revisions(conn)
+                now = db.generation = datetime.now(UTC).isoformat()
+                conn.execute(
+                    insert(case_metadata_t).values(
+                        case_id=case_id,
+                        ingested_at=now,
+                        evidence_root=evidence_root,
+                        extractor_versions=json.dumps({}),
+                    )
                 )
-            )
-            conn.execute(
-                insert(report_attempts_t).values(
-                    attempt_id=uuid4().hex,
-                    run_id="",
-                    status="unattempted",
-                    detail="No finalization call recorded since case creation.",
+                conn.execute(
+                    insert(report_attempts_t).values(
+                        attempt_id=uuid4().hex,
+                        run_id="",
+                        status="unattempted",
+                        detail="No finalization call recorded since case creation.",
+                    )
                 )
-            )
+            stat = db_path.stat()
+            db.file_identity = (stat.st_dev, stat.st_ino)
+        except BaseException:
+            db.close()
+            raise
         return db
 
     @classmethod
@@ -619,23 +631,38 @@ class CaseDB:
         db_path = db_dir / f"{case_id}.db"
         if not db_path.exists():
             raise FileNotFoundError(f"Case database not found: {db_path}")
+        from mulder.job_status import migrate
+
         db = cls(db_path)
-        with db._engine.begin() as conn:
-            conn.execute(text(_FTS_CREATE))
-            conn.execute(text(_IX_WINDOWS_SOURCE_LINE))
-            _migrate_add_mitre_attack_ids(conn)
-            _migrate_add_narrative(conn)
-            _migrate_add_evidence_registry(conn)
-            _migrate_add_windows_hash(conn)
-            _migrate_add_bookmarks(conn)
-            _migrate_add_progress(conn)
-            _migrate_add_kv_store(conn)
-            for statement in _LOG_TABLES_CREATE:
-                conn.execute(text(statement))
-            # IF NOT EXISTS, not a check-then-create: every session's server
-            # opens the case, several at once during extraction.
-            conn.execute(CreateTable(questions_t, if_not_exists=True))
-            _install_report_revisions(conn)
+        try:
+            with db._engine.begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                migrate(conn)
+                conn.execute(text(_FTS_CREATE))
+                conn.execute(text(_IX_WINDOWS_SOURCE_LINE))
+                _migrate_add_mitre_attack_ids(conn)
+                _migrate_add_narrative(conn)
+                _migrate_add_evidence_registry(conn)
+                _migrate_add_windows_hash(conn)
+                _migrate_add_bookmarks(conn)
+                _migrate_add_progress(conn)
+                _migrate_add_kv_store(conn)
+                for statement in _LOG_TABLES_CREATE:
+                    conn.execute(text(statement))
+                # IF NOT EXISTS, not a check-then-create: every session's server
+                # opens the case, several at once during extraction.
+                conn.execute(CreateTable(questions_t, if_not_exists=True))
+                _install_report_revisions(conn)
+                db.generation = conn.execute(
+                    select(case_metadata_t.c.ingested_at).where(
+                        case_metadata_t.c.case_id == case_id
+                    )
+                ).scalar_one()
+            stat = db_path.stat()
+            db.file_identity = (stat.st_dev, stat.st_ino)
+        except BaseException:
+            db.close()
+            raise
         return db
 
     def close(self) -> None:

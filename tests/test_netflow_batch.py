@@ -41,19 +41,21 @@ def store(nf_env: Env) -> Iterator[JobStore]:
 
 def test_batch_result_carries_source_name_and_counts(nf_env: Env, store: JobStore) -> None:
     day_dir = nf_env.tree(days=range(63, 64), strays=False)
-    batch = store.submit_batch(
-        [
+    submitted = nf_env.call(
+        "start_extraction_batch",
+        tasks=[
             {
                 "tool": "run_netflow_sweep",
                 "args": {"evidence_path": str(day_dir), "ports": [445, 3389]},
             }
-        ]
+        ],
     )
-    assert batch.done_event.wait(timeout=60)
-    status = store.get_batch_status(batch.batch_id)
-    assert status is not None and status["completed"] == 1 and status["all_done"]
+    batch_id = submitted["batch_id"]
+    assert store.wait_for_batch(batch_id, timeout=60)
+    status = nf_env.call("check_extraction_status", batch_id=batch_id)
+    assert status["completed"] == 1 and status["all_done"]
 
-    summary = nf_env.call("get_completed_results", batch_id=batch.batch_id)
+    summary = nf_env.call("get_completed_results", batch_id=batch_id)
     assert summary["status"] == "success" and summary["results_returned"] == 1
     (r,) = summary["results"]
     assert r["tool"] == "run_netflow_sweep"
@@ -63,14 +65,14 @@ def test_batch_result_carries_source_name_and_counts(nf_env: Env, store: JobStor
     assert r["tool_call_id"].startswith("tc_")
 
     entry = nf_env.audit_entry(r["tool_call_id"])
-    assert entry["batch_id"] == batch.batch_id
+    assert entry["batch_id"] == batch_id
     assert entry["params"]["source"] == r["source_name"]
     assert entry["params"]["ports"] == [445, 3389]
 
     nf_env.audit.log_finding_submission("f-nf-1", [r["tool_call_id"]])
     chain = nf_env.audit.get_provenance_chain("f-nf-1", nf_env.db)
     assert [t.tool_name for t in chain.tool_calls] == ["run_netflow_sweep"]
-    assert chain.tool_calls[0].batch_id == batch.batch_id
+    assert chain.tool_calls[0].batch_id == batch_id
     assert [s.source_name for s in chain.sources] == [r["source_name"]]
     assert chain.sources[0].source_path == str(day_dir)
     assert chain.sources[0].extractor == "nfdump"

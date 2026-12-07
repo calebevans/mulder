@@ -12,7 +12,9 @@ import json
 import logging
 import os
 import re
+import sys
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,10 +26,12 @@ from claude_agent_sdk.types import (
     SystemMessage,
     TextBlock,
     ThinkingBlock,
+    ToolResultBlock,
     ToolUseBlock,
 )
 from rich.text import Text
 
+from mulder.job_status import SCOPE_ENV, submission_scope
 from mulder.orchestrator.budget import TokenBudget
 from mulder.orchestrator.display import InvestigationDashboard
 from mulder.orchestrator.errors import (
@@ -39,10 +43,12 @@ from mulder.orchestrator.errors import (
 from mulder.orchestrator.models import ModelConfig
 from mulder.orchestrator.proxy import ModelSettings, is_proxy_model
 from mulder.orchestrator.types import EffortLevel, PhaseResult, extract_json_from_text
+from mulder.patterns import DB_DIR_ENV_VAR
 from mulder.report.provenance import RUN_ID_ENV
 from mulder.server.tool_access import ALL_ROLES, ALLOWED_TOOLS_ENV, get_tools_for_role
 
 logger = logging.getLogger(__name__)
+scope_attestations: ContextVar[set[str] | None] = ContextVar("scope_attestations", default=None)
 
 
 @dataclass
@@ -612,8 +618,8 @@ class SessionExecutor:
             if case_id:
                 servers["mulder"] = {
                     "type": "stdio",
-                    "command": "mulder",
-                    "args": ["serve", "--case-id", case_id],
+                    "command": sys.executable,
+                    "args": ["-m", "mulder.cli", "serve", "--case-id", case_id],
                 }
             if "mulder" in servers:
                 # The server cannot see this session's options, so hand it the
@@ -624,6 +630,12 @@ class SessionExecutor:
                     **servers["mulder"],
                     "env": {
                         **(servers["mulder"].get("env") or {}),
+                        SCOPE_ENV: submission_scope.get(),
+                        **(
+                            {DB_DIR_ENV_VAR: str(Path(self._env[DB_DIR_ENV_VAR]).resolve())}
+                            if DB_DIR_ENV_VAR in self._env
+                            else {}
+                        ),
                         ALLOWED_TOOLS_ENV: ",".join(allowed_tools),
                         **({RUN_ID_ENV: self._env[RUN_ID_ENV]} if RUN_ID_ENV in self._env else {}),
                     },
@@ -718,6 +730,7 @@ class SessionExecutor:
         messages: list[str] = []
         collected_tool_names: list[str] = []
         collected_batch_ids: set[str] = set()
+        pending_submissions: set[str] = set()
         turns_used = 0
         session_id = ""
 
@@ -832,7 +845,11 @@ class SessionExecutor:
                         if _is_payment_required(message):
                             raise OutOfCreditError(message.result or "HTTP 402 Payment Required")
 
-                    self._extract_batch_ids_from_message(message, collected_batch_ids)
+                    self._extract_batch_ids_from_message(
+                        message, collected_batch_ids, pending_submissions
+                    )
+                    if (attestations := scope_attestations.get()) is not None:
+                        attestations.update(collected_batch_ids)
             except KeyboardInterrupt:
                 raise
             except SystemExit:
@@ -1156,35 +1173,46 @@ class SessionExecutor:
         return tok_in, tok_out
 
     @staticmethod
-    def _extract_batch_ids_from_message(message: Any, batch_ids: set[str]) -> None:
-        """Extract batch IDs from tool_result content blocks in a message.
-
-        Inspects any message with a ``content`` attribute for blocks whose
-        ``type`` is ``"tool_result"``. When the block content is a JSON string
-        containing a ``batch_id`` field, that ID is added to the accumulator.
-
-        Args:
-            message: A streamed message from the SDK (any type).
-            batch_ids: Accumulator set to add discovered IDs to (mutated).
-        """
+    def _extract_batch_ids_from_message(
+        message: Any, batch_ids: set[str], pending: set[str]
+    ) -> None:
+        """Attest submitted IDs using matched Mulder tool calls and results."""
         content = getattr(message, "content", None)
-        if not content:
-            return
         if not isinstance(content, list):
             return
-
         for block in content:
-            if getattr(block, "type", None) != "tool_result":
-                continue
-            block_content = getattr(block, "content", None)
-            if not isinstance(block_content, str):
-                continue
-            try:
-                data = json.loads(block_content)
-                if isinstance(data, dict) and "batch_id" in data:
-                    batch_ids.add(data["batch_id"])
-            except (json.JSONDecodeError, TypeError):
-                pass
+            if (
+                isinstance(block, ToolUseBlock)
+                and block.name == "mcp__mulder__start_extraction_batch"
+            ):
+                pending.add(block.id)
+            elif isinstance(block, ToolResultBlock) and block.tool_use_id in pending:
+                pending.remove(block.tool_use_id)
+                if block.is_error:
+                    continue
+                payload = block.content
+                texts: list[object]
+                if isinstance(payload, str):
+                    texts = [payload]
+                elif isinstance(payload, list):
+                    texts = [
+                        item.get("text")
+                        for item in payload
+                        if isinstance(item, dict) and item.get("type") == "text"
+                    ]
+                else:
+                    continue
+                for text in texts:
+                    if not isinstance(text, str):
+                        continue
+                    try:
+                        data = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(data, dict) and data.get("status") == "submitted":
+                        batch_id = data.get("batch_id")
+                        if isinstance(batch_id, str) and batch_id:
+                            batch_ids.add(batch_id)
 
     def _new_model_usage(self, message: ResultMessage, resume: str) -> dict[str, Any]:
         """Return the per-model usage *message* adds to what was already counted.

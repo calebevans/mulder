@@ -137,8 +137,7 @@ def test_open_case_is_refused_while_a_tool_call_runs(two_cases: Path) -> None:
 
 def test_switch_is_refused_while_a_job_store_batch_runs(two_cases: Path) -> None:
     store = MagicMock()
-    store.batch_ids.return_value = ["batch-1"]
-    store.get_batch_status.return_value = {"all_done": False}
+    store.active_batch_id.return_value = "batch-1"
     with (
         patch("mulder.server.app._job_store", store),
         pytest.raises(RuntimeError, match="Cannot switch cases"),

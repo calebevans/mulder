@@ -54,3 +54,7 @@ class OutOfCreditError(Exception):
 #: Errors that end the investigation at once: no retry, no continuation, no
 #: further phase.
 FATAL_ERRORS = (AuthenticationError, ModelNotAvailableError, OutOfCreditError)
+
+
+class ExtractionBarrierError(RuntimeError):
+    """A submission scope could not be certified complete."""
