@@ -356,6 +356,8 @@ class JobRepository:
             case_lifecycle(self.path, deadline),
             self.transaction(write=True, deadline=deadline) as conn,
         ):
+            if time.monotonic() >= deadline:
+                raise ObservationError("Timed out sealing extraction submission scope")
             migrate(conn)
             conn.execute(
                 sqlite_insert(scopes)
@@ -410,6 +412,8 @@ class JobRepository:
                     owners.setdefault(row["owner"], []).append(row["job_id"])
             changed = False
             for owner, ids in owners.items():
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 changed |= self._reconcile(owner, ids, deadline)
             if changed:
                 with self.transaction(deadline=deadline) as conn:

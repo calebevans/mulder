@@ -18,6 +18,7 @@ MODULES = [
     "cut_short.py",
     "db.py",
     "dirroot.py",
+    "job_status.py",
     "linuxvol.py",
     "logparse.py",
     "logtable.py",

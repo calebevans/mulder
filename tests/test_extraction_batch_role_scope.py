@@ -70,6 +70,20 @@ def test_task_outside_the_sessions_tools_is_refused_and_the_rest_still_run() -> 
     assert _calls == ["extract_tool"]
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["open_case", "scan_evidence", "start_extraction_batch", "wait", "wait_all", "run_parallel"],
+)
+def test_case_and_job_controls_cannot_be_enqueued(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ALLOWED_TOOLS_ENV, f"mcp__mulder__{name}")
+    result = _submit([{"tool": name}], extra={name: _other_tool})
+    assert result["status"] == "error"
+    assert result["tasks_not_available"][0]["tool"] == name
+    assert _calls == []
+
+
 def test_a_tool_with_no_registry_entry_is_refused_by_a_restricted_session() -> None:
     """A dispatch entry nobody registered for any role must not slip through."""
     assert "other_tool" not in app._tool_dispatch_sync

@@ -580,6 +580,7 @@ def wait_all(
             params={"batch_ids": batch_ids},
             output_hash=hash_output({"all_done": all_done, "count": len(batch_ids)}),
             duration_ms=elapsed,
+            status="error" if errors else None,
         )
     except RuntimeError:
         logger.warning("Audit skipped: no active case context for wait_all")
@@ -597,6 +598,8 @@ def wait_all(
         result["error_message"] = (
             "Some batch IDs are invalid" if statuses else "All batch IDs are invalid"
         )
+        if remaining:
+            result["still_running"] = remaining
     elif not all_done:
         still_running = list(remaining)
         result["still_running"] = still_running
@@ -691,7 +694,13 @@ def wait(
                         }
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    return {**envelope, "status": "timeout", "message": "Extraction still running"}
+                    message = (
+                        f"Job {job_id} still running after {elapsed}s"
+                        if job_id is not None
+                        else f"Batch {batch_id} still running after {elapsed}s. "
+                        f"Call wait(batch_id='{batch_id}') again to keep waiting."
+                    )
+                    return {**envelope, "status": "timeout", "message": message}
                 if job_id is None and batch_id is not None:
                     with store._lock:
                         batch = store._batches.get(batch_id)

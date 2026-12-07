@@ -19,6 +19,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mulder.db import CaseDB
+from mulder.job_status import JobRepository
 from mulder.models import WindowRow
 from mulder.server import app
 from mulder.server.jobs import JobStore
@@ -54,6 +55,7 @@ def ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[CaseDB]:
     _add(db, "evtx.security", ["secret logon 4624"])
 
     monkeypatch.setattr(app, "_ctx", SimpleNamespace(case_id="c242", db=db, audit=Mock()))
+    monkeypatch.setattr(app, "_cfg", app.ServerConfig(db_dir=tmp_path))
     yield db
     db.close()
 
@@ -120,10 +122,13 @@ def dispatch_search(
         submitted = app._tool_dispatch_sync["start_extraction_batch"](tasks)
         if submitted.get("tasks_rejected"):
             return {"error": submitted["tasks_rejected"][0]["error"]}
-        assert store.wait_for_batch(submitted["batch_id"], timeout=5)
-        completed = store.get_completed_results(submitted["batch_id"])
-        assert completed and len(completed) == 1
-        return completed[0]["result"]  # type: ignore[no-any-return]
+        batch_id = submitted["batch_id"]
+        assert store.wait_for_batch(batch_id, timeout=5)
+        repo = JobRepository(ctx.db_path, "c242")
+        [job] = repo.snapshot([batch_id])[batch_id]
+        response = app._tool_dispatch_sync["wait"](job_id=job["job_id"])
+        assert response["job_status"] == "completed"
+        return response["result"]  # type: ignore[no-any-return]
 
     def invoke(**kwargs: Any) -> dict[str, Any]:
         return anyio.run(call, {"query": "secret", **kwargs})

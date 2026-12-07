@@ -573,27 +573,22 @@ def _try_open_existing(
     evidence_root: str,
     replace: bool,
     db_dir: Path,
-) -> dict[str, object] | None:
-    """Attempt to open an existing case DB, protecting populated databases.
+) -> tuple[CaseDB | None, dict[str, object] | None]:
+    """Inspect an existing DB before either reusing or replacing it.
 
-    Returns a response dict if the existing DB was opened (or an error
-    response for corrupt DBs when ``replace`` is False). Returns ``None``
-    when the caller should proceed to create a fresh database (only
-    possible for empty, corrupt DBs with ``replace=True``).
+    The caller holds the case lifecycle lock. A returned handle belongs
+    to the caller. With no handle or response, replacement may proceed.
     """
-    # ``existing`` is handed to _build_context on the success paths, which
-    # takes ownership of it. It is only orphaned when the open succeeded and a
-    # query on it then raised, so that is the case this pre-binding covers.
-    if replace and (db_dir / f"{case_id}.db").stat().st_size == 0:
-        return None
-
     existing = None
     try:
+        if replace and (db_dir / f"{case_id}.db").stat().st_size == 0:
+            return None, None
         existing = CaseDB.open(case_id, db_dir)
         meta = existing.get_case_metadata()
         source_count = existing.get_source_count()
         has_jobs = (
             replace
+            and source_count == 0
             and JobRepository(
                 existing.db_path, case_id, identity=existing.file_identity
             ).has_history()
@@ -612,19 +607,19 @@ def _try_open_existing(
             logger.exception("Failed to open existing case '%s'", case_id)
             from mulder.server.helpers import error_response, make_tool_call_id
 
-            return error_response(
+            return None, error_response(
                 make_tool_call_id(),
                 "create_case",
                 {"case_id": case_id, "evidence_root": evidence_root, "replace": replace},
                 f"Failed to open existing case DB: {exc}",
                 error_type="database_error",
-                suggestion="Use replace=true to recreate the case.",
+                suggestion="Use replace=true to recreate the case." if repairable else None,
             )
         logger.warning(
             "Existing DB for '%s' is corrupt and replace=True; recreating.",
             case_id,
         )
-        return None
+        return None, None
 
     if source_count > 0:
         if replace:
@@ -634,8 +629,7 @@ def _try_open_existing(
                 case_id,
                 source_count,
             )
-        _build_context(case_id, existing)
-        return {
+        return existing, {
             "status": "case_exists",
             "case_id": case_id,
             "created_at": meta.ingested_at,
@@ -650,8 +644,7 @@ def _try_open_existing(
         }
 
     if not replace or has_jobs:
-        _build_context(case_id, existing)
-        return {
+        return existing, {
             "status": "case_exists",
             "case_id": case_id,
             "created_at": meta.ingested_at,
@@ -663,7 +656,7 @@ def _try_open_existing(
         }
 
     existing.close()
-    return None
+    return None, None
 
 
 @_case_switch()
@@ -713,22 +706,28 @@ def create_case(
     db_file = cfg.db_dir / f"{case_id}.db"
     cfg.db_dir.mkdir(parents=True, exist_ok=True)
     with case_lifecycle(db_file):
+        db = None
+        response = None
         if db_file.exists():
-            existing = _try_open_existing(case_id, evidence_root, replace, cfg.db_dir)
-            if existing is not None:
-                return existing
+            db, response = _try_open_existing(case_id, evidence_root, replace, cfg.db_dir)
+        if db is None:
+            if response is not None:
+                return response
+            if db_file.exists():
+                db_file.unlink()
+                for suffix in (".audit.jsonl", ".plaso"):
+                    sidecar = cfg.db_dir / f"{case_id}{suffix}"
+                    if sidecar.exists():
+                        sidecar.unlink()
+            logger.info("Creating empty case database for '%s' ...", case_id)
+            db = CaseDB.create(case_id, evidence_root, cfg.db_dir)
 
-        if db_file.exists():
-            db_file.unlink()
-            for suffix in (".audit.jsonl", ".plaso"):
-                sidecar = cfg.db_dir / f"{case_id}{suffix}"
-                if sidecar.exists():
-                    sidecar.unlink()
-
-        logger.info("Creating empty case database for '%s' ...", case_id)
-
-        db = CaseDB.create(case_id, evidence_root, cfg.db_dir)
-        return _build_context(case_id, db)
+    try:
+        ctx = _build_context(case_id, db)
+    except BaseException:
+        db.close()
+        raise
+    return response if response is not None else ctx
 
 
 _PARALLEL_TEXT_CAP = 500

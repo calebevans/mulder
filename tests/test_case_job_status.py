@@ -332,7 +332,33 @@ async def test_runner_orders_analyst_after_committed_scope(
 
     async def executor(*args: Any, **kwargs: Any) -> ExecutionResults:
         assert (scope := submission_scope.get())
-        repo.register(batch, producer.token, scope, "tc_submission", [(job, "controlled")])
+        repo.register(
+            batch,
+            producer.token,
+            scope,
+            "tc_submission",
+            [("job_success", "controlled"), (job, "controlled")],
+        )
+        assert repo.transition(
+            batch,
+            "job_success",
+            producer.token,
+            "pending",
+            0,
+            state="running",
+            attempt=1,
+            started_at=time.time(),
+        )
+        assert repo.transition(
+            batch,
+            "job_success",
+            producer.token,
+            "running",
+            1,
+            state="completed",
+            finished_at=time.time(),
+            result='{"tool_call_id":"tc_success"}',
+        )
         assert repo.transition(
             batch,
             job,
@@ -349,6 +375,7 @@ async def test_runner_orders_analyst_after_committed_scope(
 
     async def analyst(*args: Any, **kwargs: Any) -> AnalystResult:
         assert history == ["committed"]
+        assert [row["state"] for row in repo.snapshot([batch])[batch]] == ["completed", "failed"]
         assert args[2].coverage_gaps[0]["job_id"] == job
         history.append("analyst")
         return AnalystResult(1, None, [], 1)
@@ -457,6 +484,58 @@ def test_replacement_protects_zero_source_history_and_rejects_stale_context(
         assert isinstance(response, dict) and response["status"] == "case_exists"
         assert response["evidence_root"] == "replacement" and response["source_count"] == 0
     finally:
+        app._close_current_ctx()
+
+
+def test_replace_serializes_with_atomic_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(app, "_cfg", app.ServerConfig(db_dir=tmp_path))
+    monkeypatch.setattr(app, "_ctx", None)
+    monkeypatch.setattr(app, "_job_store", None)
+    CaseDB.create("case", "synthetic fixture", tmp_path).close()
+    repo = JobRepository(tmp_path / "case.db", "case")
+    producer = Producer(repo.path)
+    uncommitted, replacing, release = (threading.Event() for _ in range(3))
+    transaction = repo.transaction
+
+    @contextmanager
+    def hold_commit(*, write: bool = False, deadline: float | None = None) -> Iterator[Any]:
+        with transaction(write=write, deadline=deadline) as conn:
+            yield conn
+            if write:
+                uncommitted.set()
+                assert release.wait(5)
+
+    def replace() -> app.ServerContext | dict[str, object]:
+        replacing.set()
+        return app.create_case("case", "replacement", replace=True)
+
+    monkeypatch.setattr(repo, "transaction", hold_commit)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            registration = pool.submit(
+                repo.register,
+                "bg_batch",
+                producer.token,
+                "",
+                "tc_submit",
+                [("job_one", "fake"), ("job_two", "fake")],
+            )
+            try:
+                assert uncommitted.wait(5)
+                assert not repo.snapshot(["bg_batch"])
+                replacement = pool.submit(replace)
+                assert replacing.wait(5)
+            finally:
+                release.set()
+            registration.result(timeout=5)
+            response = replacement.result(timeout=5)
+            assert isinstance(response, dict) and response["status"] == "case_exists"
+        assert len(repo.snapshot(["bg_batch"])["bg_batch"]) == 2
+    finally:
+        producer.close()
         app._close_current_ctx()
 
 

@@ -15,6 +15,7 @@ from click.testing import CliRunner
 from rich.console import Console
 
 from mulder.cli import cli
+from mulder.db import CaseDB
 from mulder.orchestrator.display import InvestigationDashboard
 from mulder.orchestrator.gates import GateResult
 from mulder.orchestrator.phases import ALTERNATIVE_NARRATIVE, REPORT
@@ -27,9 +28,10 @@ GAP = "timestamp_coverage: 3 non-negative finding(s) missing event_time_start: [
 class _Harness:
     """Mock roles around a real ``run_remediation`` and capture every prompt."""
 
-    def __init__(self, gate_outcomes: list[bool]) -> None:
+    def __init__(self, gate_outcomes: list[bool], tmp_path: Path) -> None:
+        CaseDB.create("test-case", "/evidence", tmp_path).close()
         with patch("mulder.orchestrator.runner.InvestigationDashboard"):
-            self.orch = Orchestrator("/evidence", case_id="test-case")
+            self.orch = Orchestrator("/evidence", case_id="test-case", db_dir=tmp_path)
         self.gate_outcomes = iter(gate_outcomes)
         self.planner_contexts: list[str] = []
         self.session_prompts: list[str] = []
@@ -69,8 +71,8 @@ class _Harness:
 
 
 @pytest.mark.asyncio()
-async def test_gap_text_reaches_remediation_prompt_before_any_replan() -> None:
-    h = _Harness(gate_outcomes=[False, True])
+async def test_gap_text_reaches_remediation_prompt_before_any_replan(tmp_path: Path) -> None:
+    h = _Harness(gate_outcomes=[False, True], tmp_path=tmp_path)
     result = await h.run()
 
     assert result.success
@@ -84,8 +86,8 @@ async def test_gap_text_reaches_remediation_prompt_before_any_replan() -> None:
 
 
 @pytest.mark.asyncio()
-async def test_failed_remediation_falls_back_to_full_cycle_with_gaps() -> None:
-    h = _Harness(gate_outcomes=[False, False, True])
+async def test_failed_remediation_falls_back_to_full_cycle_with_gaps(tmp_path: Path) -> None:
+    h = _Harness(gate_outcomes=[False, False, True], tmp_path=tmp_path)
     result = await h.run()
 
     assert result.success
@@ -96,9 +98,9 @@ async def test_failed_remediation_falls_back_to_full_cycle_with_gaps() -> None:
 
 
 @pytest.mark.asyncio()
-async def test_remediation_attempts_count_against_max_retries() -> None:
+async def test_remediation_attempts_count_against_max_retries(tmp_path: Path) -> None:
     assert ALTERNATIVE_NARRATIVE.max_retries == 2
-    h = _Harness(gate_outcomes=[False, False, False, False])
+    h = _Harness(gate_outcomes=[False, False, False, False], tmp_path=tmp_path)
     result = await h.run()
 
     assert not result.success

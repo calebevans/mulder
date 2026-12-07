@@ -488,6 +488,9 @@ class _Run:
         self.prompts[role] = prompt
         phase, _, kind = role.partition(".")
         if role == "catalog":
+            directory = self.orch._db_dir
+            if not (directory / f"{CASE}.db").exists():
+                CaseDB.create(CASE, "/evidence", directory).close()
             systems = [{"name": name} for name in self.systems]
             text = json.dumps({"case_id": CASE, "evidence_root": "/evidence", "systems": systems})
         elif role == "report":
