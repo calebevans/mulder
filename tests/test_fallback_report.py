@@ -9,6 +9,7 @@ not completed. A report finalized during the same run is never touched.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -17,7 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -456,18 +457,14 @@ def _invoke(db_dir: Path, outcome: object) -> Any:
         current_phase="extraction",
         systems_done={"host-a": True, "host-b": False},
         dashboard=MagicMock(),
-        run=MagicMock(),
+        run=AsyncMock(return_value=outcome),
         report_run_id="run-test",
         _write_model_usage=MagicMock(),
         _session=SimpleNamespace(last_query_error=""),
     )
-    pipeline = MagicMock(return_value=outcome)
     if isinstance(outcome, BaseException) or callable(outcome):
-        pipeline.side_effect = outcome
-    with (
-        patch("mulder.orchestrator.runner.Orchestrator", return_value=orch),
-        patch("asyncio.run", pipeline),
-    ):
+        orch.run.side_effect = outcome
+    with patch("mulder.orchestrator.runner.Orchestrator", return_value=orch):
         return CliRunner().invoke(cli, ["investigate", "/evidence", CASE, "--db-dir", str(db_dir)])
 
 
@@ -509,9 +506,9 @@ class TestInvestigateCli:
         """``docker stop`` sends SIGTERM, which by default kills with no report."""
         _make_case(tmp_path)
 
-        def terminated(_coro: object) -> None:
+        async def terminated() -> None:
             os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(1)  # cut short by KeyboardInterrupt once the signal is handled
+            await asyncio.sleep(0.1)  # the installed handler cancels the running pipeline
 
         # Ignored for the test, so a missing handler fails it instead of
         # killing the test run.

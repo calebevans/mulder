@@ -328,6 +328,9 @@ class Orchestrator:
         # membership again once the server and all its writers are gone.
         deadline = time.monotonic() + 1.0
         for scope in managed.scopes:
+            if time.monotonic() >= deadline:
+                logger.warning("Timed out reconciling managed extraction scopes")
+                break
             if not (self._db_dir / f"{self._case_id}.db").is_file():
                 break
             try:

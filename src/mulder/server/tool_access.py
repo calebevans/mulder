@@ -76,6 +76,10 @@ def tool_access(*roles: Role, unthrottled: bool = False) -> Callable[[F], F]:
 
 def get_tools_for_role(role: Role) -> list[str]:
     """Return sorted MCP tool names accessible by a given role."""
+    # Phase definitions can be the first consumer in a fresh CLI process.
+    # Import the registrations without creating a case context or JobStore.
+    from mulder.server import app as _app  # noqa: F401
+
     return sorted(f"mcp__mulder__{name}" for name, allowed in _registry.items() if role & allowed)
 
 

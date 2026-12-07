@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -284,8 +285,14 @@ async def test_concurrent_real_hosts_resume_and_no_tools(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process ownership")
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("loopback_network")
-async def test_real_host_exits_when_investigation_owner_is_killed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGKILL])
+async def test_real_cli_terminates_connected_host(
+    tmp_path: Path,
+    stop_signal: signal.Signals,
+) -> None:
     import sys
+
+    from tests.test_managed_mcp import _until_dead
 
     if sys.platform != "linux":
         pytest.skip("the managed Claude parent-death hook is Linux-specific")
@@ -293,38 +300,42 @@ async def test_real_host_exits_when_investigation_owner_is_killed(tmp_path: Path
     if not os.access(cli, os.X_OK):
         pytest.skip("The pinned SDK's bundled Claude binary is unavailable")
 
-    from tests.test_managed_mcp import _until_dead
-
-    with CaseDB.create("owner-death", str(tmp_path), tmp_path):
-        pass
-    delivered = asyncio.Event()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    source = evidence / "fixture.log"
+    source.write_text("synthetic log fixture")
+    cases = tmp_path / "cases"
+    with CaseDB.create("owner-death", str(evidence), cases) as db:
+        db.register_source("fixture.log", str(source), "hash-fixture", "fixture", 1)
+    connected = asyncio.Event()
     release = asyncio.Event()
-    tool_id = "toolu_" + uuid4().hex
     errors: list[Exception] = []
+    action_id = "toolu_" + uuid4().hex
 
     async def messages(request: Request) -> Response:
         try:
             body = await request.json()
-            recent = body["messages"][-1]["content"]
-            result = next(
-                (
-                    block
-                    for block in recent
-                    if isinstance(block, dict) and block.get("tool_use_id") == tool_id
-                ),
-                None,
-            )
-            if result is None:
-                action = {"type": "tool_use", "name": LIST, "id": tool_id, "input": {}}
-            else:
-                assert not result.get("is_error")
-                assert "owner-death" in json.dumps(result)
-                delivered.set()
+            offered = {tool["name"] for tool in body.get("tools", [])}
+            assert {LIST, "mcp__mulder__scan_evidence"} <= offered
+            assert not {GUIDE, "mcp__mulder__submit_finding", "Bash"} & offered
+            content = body["messages"][-1]["content"]
+            results = [
+                item
+                for item in content
+                if isinstance(item, dict) and item.get("tool_use_id") == action_id
+            ]
+            if results:
+                assert not results[0].get("is_error"), results
+                assert "owner-death" in json.dumps(results)
+                connected.set()
                 await release.wait()
                 action = {"type": "text", "text": "fixture ended"}
+            else:
+                action = {"type": "tool_use", "name": LIST, "id": action_id, "input": {}}
             return Response(_sse(body["model"], action), media_type="text/event-stream")
         except Exception as exc:
             errors.append(exc)
+            connected.set()
             return Response(status_code=400)
 
     with socket.socket() as listener:
@@ -351,39 +362,26 @@ async def test_real_host_exits_when_investigation_owner_is_killed(tmp_path: Path
         )
         owner = await asyncio.create_subprocess_exec(
             sys.executable,
-            "-c",
-            """
-import asyncio
-import sys
-from pathlib import Path
-from mulder.orchestrator.display import InvestigationDashboard
-from mulder.orchestrator.managed_mcp import ManagedMCP
-from mulder.orchestrator.models import ModelConfig
-from mulder.orchestrator.session import SessionExecutor
-
-async def main():
-    root = Path(sys.argv[1])
-    owner = ManagedMCP(root, "owner-death", "fixture-run")
-    try:
-        await owner.start()
-        session = SessionExecutor(InvestigationDashboard(), ModelConfig(), str(root), {}, "low")
-        session.managed_mcp = owner
-        await session.execute(
-            "Follow the provider fixture.", "Benign tool fixture.", "claude-sonnet-4-6",
-            ["mcp__mulder__list_cases"], [], 3,
-        )
-    finally:
-        await owner.close()
-
-asyncio.run(main())
-""",
-            str(tmp_path),
+            "-m",
+            "mulder.cli",
+            "investigate",
+            str(evidence),
+            "owner-death",
+            "--db-dir",
+            str(cases),
+            "--cwd",
+            str(tmp_path / "work"),
+            "--model",
+            "claude-sonnet-4-6",
+            "--no-thinking",
             env=environment,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
         )
         claude_pids: list[int] = []
         server_pids: list[int] = []
         try:
-            await asyncio.wait_for(delivered.wait(), 45)
+            await asyncio.wait_for(connected.wait(), 45)
             assert not errors, errors
             for child in psutil.Process(owner.pid).children():
                 command = child.cmdline()
@@ -392,10 +390,23 @@ asyncio.run(main())
                 if "mulder.server.managed" in command:
                     server_pids.append(child.pid)
             assert len(claude_pids) == len(server_pids) == 1
-            owner.kill()
-            await owner.wait()
+            logs = (cases / "mulder.log").read_text()
+            assert f"called list_cases (pid={server_pids[0]})" in logs
+            owner.send_signal(stop_signal)
+            if stop_signal == signal.SIGTERM:
+                await asyncio.sleep(0.1)
+                if owner.returncode is None:
+                    owner.send_signal(stop_signal)
+            output, _ = await asyncio.wait_for(owner.communicate(), 25)
             async with asyncio.timeout(5):
                 await asyncio.gather(*(_until_dead(pid) for pid in [*claude_pids, *server_pids]))
+            if stop_signal == signal.SIGTERM:
+                assert owner.returncode == 1
+                assert b"Investigation INCOMPLETE" in output
+                (report,) = cases.glob("*.partial*.md")
+                assert "interrupted (Ctrl-C or SIGTERM)" in report.read_text()
+            else:
+                assert owner.returncode == -signal.SIGKILL
         finally:
             if owner.returncode is None:
                 owner.kill()

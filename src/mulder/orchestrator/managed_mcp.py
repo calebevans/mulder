@@ -106,9 +106,22 @@ class ManagedMCP:
         while not self._exited():
             await asyncio.sleep(0.05)
         if not self._stopping:
+            self._signal(signal.SIGKILL)
             self._fail("Managed MCP server exited during the investigation")
 
     async def start(self) -> None:
+        if self.process is not None or self._cleanup_task is not None:
+            raise ManagedMCPError("The managed MCP server has already been started or closed")
+        try:
+            await self._start()
+        except BaseException:
+            try:
+                await self.close()
+            except Exception:
+                logger.exception("Managed MCP startup cleanup failed")
+            raise
+
+    async def _start(self) -> None:
         if not hasattr(os, "WNOWAIT"):
             raise ManagedMCPError("Investigations require POSIX process ownership support")
         owner, child = socket.socketpair()

@@ -8,7 +8,6 @@ import sqlite3
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -33,7 +32,7 @@ def db_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setattr(app, "_ctx", None)
     monkeypatch.setattr(app, "_job_store", None)
     monkeypatch.setattr(app, "_tool_limiter", anyio.CapacityLimiter(4))
-    monkeypatch.setattr(app, "_cfg", SimpleNamespace(db_dir=dbs))
+    monkeypatch.setattr(app, "_cfg", app.ServerConfig(db_dir=dbs))
 
     async def no_wait(tool_name: str = "") -> None:
         pass

@@ -193,6 +193,7 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
     import uvicorn
 
     from mulder.job_status import SCOPE_ENV
+    from mulder.patterns import DB_DIR_ENV_VAR
     from mulder.report.provenance import RUN_ID_ENV
     from mulder.server.app import (
         _close_current_ctx,
@@ -222,6 +223,7 @@ async def serve(listener: socket.socket, control: Control, config: dict[str, Any
             raise RuntimeError(f"An investigation already owns case {case!r}") from None
 
         os.environ["MULDER_CASE_ID"] = case
+        os.environ[DB_DIR_ENV_VAR] = str(root)
         os.environ[RUN_ID_ENV] = config["run"]
         os.environ.pop(SCOPE_ENV, None)
         os.environ.pop(TOKEN_ENV, None)

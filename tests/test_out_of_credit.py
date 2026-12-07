@@ -26,6 +26,7 @@ from mulder.db import CaseDB
 from mulder.orchestrator.errors import (
     FATAL_ERRORS,
     AuthenticationError,
+    ManagedMCPError,
     ModelNotAvailableError,
     OutOfCreditError,
 )
@@ -207,7 +208,12 @@ class TestClassification:
         assert not _is_payment_required(Exception("402"))
 
     def test_fatal_errors_lists_all_three(self) -> None:
-        assert set(FATAL_ERRORS) == {AuthenticationError, ModelNotAvailableError, OutOfCreditError}
+        assert set(FATAL_ERRORS) == {
+            AuthenticationError,
+            ModelNotAvailableError,
+            OutOfCreditError,
+            ManagedMCPError,
+        }
 
 
 class TestSessionRaises:

@@ -913,7 +913,8 @@ class SessionExecutor:
                                 break
                             if leaked := builtin_tools(message):
                                 logger.warning(
-                                    "Session exposed %d built-in tools (model=%s): %s",
+                                    "Session has %d built-in tool(s) despite tools=[] "
+                                    "(model=%s): %s",
                                     len(leaked),
                                     model,
                                     ", ".join(leaked),

@@ -371,3 +371,41 @@ asyncio.run(run())
             await asyncio.gather(call_task, return_exceptions=True)
         if server_pid is not None:
             await _until_dead(server_pid)
+
+
+def test_fresh_interpreter_loads_all_phase_tool_lists() -> None:
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from mulder.orchestrator.phases import (
+    ALTERNATIVE_NARRATIVE, CATALOG, CROSS_SYSTEM, EXTRACTION, REPORT,
+)
+from mulder.server.app import _cfg, _ctx, _job_store
+from mulder.server.tool_access import Role, get_tools_for_role
+
+assert _cfg is _ctx is _job_store is None
+assert CATALOG.single_allowed_tools == get_tools_for_role(Role.CATALOG)
+assert "mcp__mulder__list_cases" in CATALOG.single_allowed_tools
+assert "mcp__mulder__submit_finding" not in CATALOG.single_allowed_tools
+assert REPORT.single_allowed_tools == get_tools_for_role(Role.REPORT)
+assert "mcp__mulder__finalize_report" in REPORT.single_allowed_tools
+for phase, roles in [
+    (EXTRACTION, (Role.EXTRACT_PLANNER, Role.EXTRACT_EXECUTOR, Role.EXTRACT_ANALYST)),
+    (CROSS_SYSTEM, (Role.CROSS_PLANNER, Role.CROSS_EXECUTOR, Role.CROSS_ANALYST)),
+    (ALTERNATIVE_NARRATIVE, (
+        Role.NARRATIVE_PLANNER, Role.NARRATIVE_EXECUTOR, Role.NARRATIVE_ANALYST,
+    )),
+]:
+    for name, role in zip(("planner", "executor", "analyst"), roles, strict=True):
+        tools = getattr(phase, f"{name}_allowed_tools")
+        assert tools and tools == get_tools_for_role(role)
+""",
+        ],
+        check=True,
+        timeout=30,
+    )
