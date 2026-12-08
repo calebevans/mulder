@@ -19,7 +19,7 @@ The tools run locally. They can catalog an evidence directory, correlate Windows
 
 ## Use as an MCP server
 
-The [mulder MCP image](https://github.com/calebevans/mulder/pkgs/container/mulder-mcp) runs on Linux AMD64 and ARM64. Use an MCP client that supports local stdio servers and a Docker Engine that supports `bind-recursive=disabled`. The configuration below uses the signed `1.6.4` image index pinned in the [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/1.6.4).
+The [mulder MCP image](https://github.com/calebevans/mulder/pkgs/container/mulder-mcp) runs on Linux AMD64 and ARM64. Use an MCP client that supports local stdio servers and a Docker Engine that supports `bind-recursive=disabled`. The configuration below uses the `1.6.5` release tag. For a digest-pinned configuration, see the [published MCP Registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.calebevans%2Fmulder/versions/latest).
 
 ### 1. Prepare evidence and case directories
 
@@ -44,7 +44,7 @@ Replace `/absolute/evidence` and `/absolute/cases` with your host paths. Add the
         "run", "--rm", "-i",
         "--mount", "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases",
         "--mount", "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled",
-        "ghcr.io/calebevans/mulder-mcp:1.6.4@sha256:bbcc9a72703019e529aa0ce57be1e9579e7ce0112c745d2c88cca05dc9f521f7"
+        "ghcr.io/calebevans/mulder-mcp:1.6.5"
       ]
     }
   }
@@ -73,7 +73,7 @@ The submitting server executes the jobs. If it exits before committing completio
 
 Connect trusted clients. Tools run with the server user's permissions. They can read files, write case data and output files, and run forensic utilities. Clients connected to the same server process share an active case. The client controls what it sends to its model provider. Enrichment tools can send indicators to external services when called. [Client permissions](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#client-permissions)
 
-For a native install with uv and Python 3.11+, use `uvx --from mulder-dfir==1.6.4 mulder serve` as the client command. If mulder is already installed, use `mulder serve`. Supply absolute evidence paths on the server host. Set `--db-dir` to choose the case directory. Some extractors require additional binaries or data files. To serve MCP from the full Docker image, add `mulder serve` after the image name. [Client configuration examples](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server)
+For a native install with uv and Python 3.11+, use `uvx --from mulder-dfir==1.6.5 mulder serve` as the client command. If mulder is already installed, use `mulder serve`. Supply absolute evidence paths on the server host. Set `--db-dir` to choose the case directory. Some extractors require additional binaries or data files. To serve MCP from the full Docker image, add `mulder serve` after the image name. [Client configuration examples](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#using-mulder-as-an-mcp-server)
 
 ## Run an autonomous investigation
 
@@ -102,7 +102,7 @@ docker run --rm -i \
   --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
   --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e ANTHROPIC_API_KEY \
-  ghcr.io/calebevans/mulder:1.6.4 mulder investigate /evidence my-case-id
+  ghcr.io/calebevans/mulder:1.6.5 mulder investigate /evidence my-case-id
 ```
 
 The [container guide](https://github.com/calebevans/mulder/blob/main/docs/usage-guide.md#running-a-container) covers Vertex AI, Bedrock, and disk operations that require FUSE.
