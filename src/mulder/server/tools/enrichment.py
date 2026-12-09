@@ -47,6 +47,7 @@ _ENRICHMENT_SOURCES: dict[str, str] = {
     "ip-api": "IP_API_KEY",
     "greynoise": "GREYNOISE_API_KEY",
     "urlscan": "URLSCAN_API_KEY",
+    "netapi": "NETAPI_API_KEY",
 }
 
 # Services that take data from anyone and hand it to whoever set the endpoint
@@ -446,6 +447,86 @@ async def _query_greynoise(
         )
 
 
+_NETAPI_THREAT_TAGS = {
+    "cert-polska": "phishing",
+    "related-phishing": "phishing",
+    "sinkhole-ns": "sinkholed-malware",
+}
+
+
+async def _query_netapi(
+    client: httpx.AsyncClient, ioc: str, ioc_type: IOCType, api_key: str
+) -> EnrichmentResult:
+    """Check an IP or domain against the NetAPI compromised lists.
+
+    IPs: addresses that attacked NetAPI's honeypot sensors, ``listed now`` if
+    within the last 48 hours, ``listed before`` if within the last 30 days.
+    Domains: malware domains held by sinkhole name servers, phishing domains
+    related to listed ones, and the CERT Polska list; a subdomain matches a
+    listed parent, reported as a ``parent:`` tag. Only a current listing
+    scores; a past one is a tag.
+    """
+    if ioc_type not in ("ipv4", "domain"):
+        return EnrichmentResult(
+            source="netapi",
+            ioc=ioc,
+            ioc_type=ioc_type,
+            found=False,
+            error="NetAPI only supports IPv4 addresses and domains",
+        )
+    try:
+        await _global_limiter.acquire()
+        resp = await client.get(
+            "https://netapi.com/api-json/",
+            params={"method": "compromised-check", "value": ioc},
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=_REQUEST_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            return EnrichmentResult(
+                source="netapi",
+                ioc=ioc,
+                ioc_type=ioc_type,
+                found=False,
+                error=f"HTTP {resp.status_code}",
+            )
+        data = resp.json()
+        now, ever = data.get("listed_now"), data.get("listed_ever")
+        if not isinstance(now, bool) or not isinstance(ever, bool):
+            raise ValueError("unexpected NetAPI response shape")
+        if not ever:
+            return EnrichmentResult(source="netapi", ioc=ioc, ioc_type=ioc_type, found=False)
+        tags = ["listed-now" if now else "listed-before"]
+        threat = data.get("threat_type")
+        reason = data.get("block_reason")
+        if isinstance(threat, str) and threat in _NETAPI_THREAT_TAGS:
+            tags.append(_NETAPI_THREAT_TAGS[threat])
+        elif isinstance(reason, str) and reason.startswith("NetAPI network sensors: "):
+            tags.append("honeypot-attacker")
+            tags.append(reason.removeprefix("NetAPI network sensors: ")[:_MAX_IP_API_FIELD_LEN])
+        matched = data.get("matched_value")
+        if isinstance(matched, str) and matched and matched.lower() != ioc.lower():
+            tags.append(f"parent:{matched[:_MAX_IP_API_FIELD_LEN]}")
+        first_seen, last_seen = data.get("first_seen"), data.get("last_seen")
+        return EnrichmentResult(
+            source="netapi",
+            ioc=ioc,
+            ioc_type=ioc_type,
+            found=True,
+            # A past listing is context, not a verdict on the indicator today.
+            reputation_score=100 if now else None,
+            malicious=now,
+            tags=tags,
+            first_seen=first_seen if isinstance(first_seen, str) else None,
+            last_seen=last_seen if isinstance(last_seen, str) else None,
+            raw=data,
+        )
+    except Exception as exc:
+        return EnrichmentResult(
+            source="netapi", ioc=ioc, ioc_type=ioc_type, found=False, error=str(exc)
+        )
+
+
 async def _query_urlscan(
     client: httpx.AsyncClient, ioc: str, ioc_type: IOCType, api_key: str
 ) -> EnrichmentResult:
@@ -815,6 +896,9 @@ async def _enrich_single_ioc(
 
     if "urlscan" not in skip_sources and "urlscan" in api_keys and ioc_type in ("domain", "ipv4"):
         results.append(await _query_urlscan(client, ioc, ioc_type, api_keys["urlscan"]))
+
+    if "netapi" not in skip_sources and "netapi" in api_keys and ioc_type in ("domain", "ipv4"):
+        results.append(await _query_netapi(client, ioc, ioc_type, api_keys["netapi"]))
 
     if "abuseipdb" not in skip_sources and "abuseipdb" in api_keys:
         results.append(await _query_abuseipdb(client, ioc, ioc_type, api_keys["abuseipdb"]))
