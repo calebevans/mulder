@@ -3172,7 +3172,7 @@ Enrich IOCs against public threat intelligence APIs (VirusTotal, AbuseIPDB, OTX,
 | iocs | list[str] | yes | IOC strings (IPs, domains, hashes, URLs) |
 | skip_sources | list[str] \| None | no | Source names to skip |
 
-**Returns:** list of enrichment dicts with `ioc`, `ioc_type`, `sources[]`, `aggregate_score`
+**Returns:** list of enrichment dicts with `ioc`, `ioc_type`, `sources[]`, and `aggregate_score`. The aggregate is the rounded mean of available reputation scores (0–100), or JSON `null` if no source produced a score. A numeric `0` counts in the mean. Clients should check for `null` before comparing or sorting scores. Older case records can contain `0` for unscored lookups.
 
 **Roles:** `EXTRACT_ANALYST` `CROSS_EXECUTOR` `CROSS_ANALYST`
 

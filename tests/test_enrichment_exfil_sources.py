@@ -162,6 +162,8 @@ async def test_new_sources_stay_off_without_keys_and_can_be_skipped() -> None:
 
     assert [s["source"] for s in no_keys["sources"]] == ["exfil-list"]
     assert skipped["sources"] == []
+    assert no_keys["aggregate_score"] is None
+    assert skipped["aggregate_score"] is None
     assert client.calls == []
 
 

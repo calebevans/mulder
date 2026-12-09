@@ -569,8 +569,9 @@ async def _query_urlscan(
         results = [r for r in data.get("results", []) if isinstance(r, dict)]
         # Verdicts are returned only on paid plans; without them urlscan tells
         # us the scan history and nothing about maliciousness, so no score.
-        judged = [r["verdicts"] for r in results if isinstance(r.get("verdicts"), dict)]
-        flagged = sum(1 for v in judged if v.get("malicious") is True)
+        verdicts = [r["verdicts"] for r in results if isinstance(r.get("verdicts"), dict)]
+        judged = [v["malicious"] for v in verdicts if isinstance(v.get("malicious"), bool)]
+        flagged = sum(judged)
         # Results come newest first, so the first is the latest scan.
         times = [t for r in results if isinstance(t := (r.get("task") or {}).get("time"), str)]
         total = data.get("total")
@@ -632,14 +633,14 @@ async def _query_abuseipdb(
                 error=f"HTTP {resp.status_code}",
             )
         data = resp.json().get("data", {})
-        score = data.get("abuseConfidenceScore", 0)
+        score = data.get("abuseConfidenceScore")
         return EnrichmentResult(
             source="abuseipdb",
             ioc=ioc,
             ioc_type=ioc_type,
             found=True,
             reputation_score=score,
-            malicious=score > 50,
+            malicious=score is not None and score > 50,
             country=data.get("countryCode"),
             raw=data,
         )
@@ -699,19 +700,21 @@ async def _query_otx(
                 error=f"HTTP {resp.status_code}",
             )
         data = resp.json()
-        pulse_count = data.get("pulse_info", {}).get("count", 0)
-        tags = data.get("pulse_info", {}).get("pulses", [])
+        pulse_info = data.get("pulse_info", {})
+        pulse_count = pulse_info.get("count")
+        tags = pulse_info.get("pulses", [])
         tag_names: list[str] = []
         for pulse in tags[:10]:
             tag_names.extend(pulse.get("tags", [])[:5])
-        score = min(100, pulse_count * 10) if pulse_count else 0
+        has_pulses = pulse_count is not None and pulse_count > 0
+        score = min(100, pulse_count * 10) if pulse_count is not None else None
         return EnrichmentResult(
             source="otx",
             ioc=ioc,
             ioc_type=ioc_type,
-            found=pulse_count > 0,
+            found=has_pulses,
             reputation_score=score,
-            malicious=pulse_count > 0,
+            malicious=has_pulses,
             tags=tag_names[:20] if tag_names else None,
             raw={"pulse_count": pulse_count},
         )
@@ -772,9 +775,11 @@ async def _query_virustotal(
             )
         data = resp.json().get("data", {}).get("attributes", {})
         stats = data.get("last_analysis_stats", {})
-        malicious_count = stats.get("malicious", 0)
-        total = sum(stats.values()) if stats else 1
-        score = round(malicious_count / max(total, 1) * 100)
+        malicious_count = stats.get("malicious")
+        total = sum(stats.values())
+        score = (
+            round(malicious_count / total * 100) if total and malicious_count is not None else None
+        )
         tags = data.get("tags", [])
         return EnrichmentResult(
             source="virustotal",
@@ -782,7 +787,7 @@ async def _query_virustotal(
             ioc_type=ioc_type,
             found=True,
             reputation_score=score,
-            malicious=malicious_count > 0,
+            malicious=malicious_count is not None and malicious_count > 0,
             tags=tags[:20] if tags else None,
             country=data.get("country"),
             asn=str(data.get("asn", "")) if data.get("asn") else None,
@@ -798,20 +803,18 @@ async def _query_virustotal(
         )
 
 
-def _aggregate_score(results: list[EnrichmentResult]) -> int:
+def _aggregate_score(results: list[EnrichmentResult]) -> int | None:
     """Compute 0-100 aggregate threat score from multi-source results.
 
     Args:
         results: List of enrichment results from various sources.
 
     Returns:
-        Aggregate threat score between 0 and 100.
+        Aggregate threat score between 0 and 100, or None when no source scored the IOC.
     """
-    if not results:
-        return 0
     scores = [r.reputation_score for r in results if r.reputation_score is not None]
     if not scores:
-        return 0
+        return None
     return min(100, max(0, round(sum(scores) / len(scores))))
 
 
@@ -961,7 +964,7 @@ async def enrich_iocs(
 
     Returns:
         List of enrichment dicts, one per IOC, containing source
-        results and an aggregate threat score.
+        results and an aggregate threat score (0–100, or null if no source scored the IOC).
     """
     ctx = get_ctx()
     tc_id = make_tool_call_id()
@@ -982,7 +985,7 @@ async def enrich_iocs(
                         "ioc": ioc,
                         "ioc_type": classify_ioc(_lookup_value(ioc)),
                         "sources": [],
-                        "aggregate_score": 0,
+                        "aggregate_score": None,
                         "error": "circuit breaker: skipped after 3 consecutive failures",
                     }
                 )
@@ -1001,7 +1004,7 @@ async def enrich_iocs(
                         "ioc": ioc,
                         "ioc_type": classify_ioc(_lookup_value(ioc)),
                         "sources": [],
-                        "aggregate_score": 0,
+                        "aggregate_score": None,
                         "error": str(exc),
                     }
                 )
@@ -1013,7 +1016,7 @@ async def enrich_iocs(
                         "ioc": ioc,
                         "ioc_type": classify_ioc(_lookup_value(ioc)),
                         "sources": [],
-                        "aggregate_score": 0,
+                        "aggregate_score": None,
                         "error": str(exc),
                     }
                 )
