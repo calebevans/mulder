@@ -72,8 +72,11 @@ def _cli_args(options: ClaudeAgentOptions) -> list[str]:
     return cmd
 
 
-def _flag(cmd: list[str], flag: str) -> list[str]:
-    return cmd[cmd.index(flag) + 1].split(",")
+def _flag_value(cmd: list[str], flag: str) -> str:
+    # The SDK emits either two arguments or a single --flag=value argument.
+    if flag in cmd:
+        return cmd[cmd.index(flag) + 1]
+    return next(arg.removeprefix(flag + "=") for arg in cmd if arg.startswith(flag + "="))
 
 
 async def _capture_options(
@@ -135,18 +138,18 @@ async def test_cli_command_disallows_off_role_tools(tmp_path: Path) -> None:
     )
     cmd = _cli_args(options)
 
-    allowed = _flag(cmd, "--allowedTools")
-    disallowed = _flag(cmd, "--disallowedTools")
+    allowed = _flag_value(cmd, "--allowedTools").split(",")
+    disallowed = _flag_value(cmd, "--disallowedTools").split(",")
     assert set(allowed) == set(EXTRACTION.analyst_allowed_tools)
     assert set(EXECUTOR_ONLY) <= set(disallowed)
     assert set(disallowed).isdisjoint(allowed)
     assert set(EXTRACTION.disallowed_tools) <= set(disallowed)
     assert set(disallowed) == set(EXTRACTION.disallowed_tools) | (ALL_TOOLS - set(allowed))
     assert len(disallowed) == len(set(disallowed))
-    assert _flag(cmd, "--permission-mode") == ["bypassPermissions"]
+    assert _flag_value(cmd, "--permission-mode") == "bypassPermissions"
     # ``--tools ""`` disables every Claude Code built-in (Read, Grep, Glob,
     # Write, WebFetch, ...) while MCP tools stay loaded (issue #213).
-    assert cmd[cmd.index("--tools") + 1] == ""
+    assert _flag_value(cmd, "--tools") == ""
     assert options.env["ENABLE_TOOL_SEARCH"] == "false"
     # No workspace .mcp.json: the CLI keeps its own MCP discovery.
     assert "--mcp-config" not in cmd
