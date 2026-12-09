@@ -218,13 +218,13 @@ The container sets `MULDER_CWD=/mulder-investigation`, so its workspace is uncha
 
 #### Published Docker launcher
 
-Install and start Docker Engine with support for `bind-recursive=disabled`. Use the published **full** image, `ghcr.io/calebevans/mulder:1.6.5`, with the explicit command `mulder serve`. For the first case, use the directories created [below](#open-your-first-case). For your own evidence, use existing, non-overlapping absolute host paths reachable by the Docker daemon. See [Volume Mounts](#volume-mounts) for evidence and case directory requirements.
+Install and start Docker Engine with support for `bind-recursive=disabled`. Use the published **full** image, `ghcr.io/calebevans/mulder:1.6.6`, with the explicit command `mulder serve`. For the first case, use the directories created [below](#open-your-first-case). For your own evidence, use existing, non-overlapping absolute host paths reachable by the Docker daemon. See [Volume Mounts](#volume-mounts) for evidence and case directory requirements.
 
 ```bash
 docker run --rm -i \
   --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
   --mount "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases" \
-  ghcr.io/calebevans/mulder:1.6.5 mulder serve
+  ghcr.io/calebevans/mulder:1.6.6 mulder serve
 ```
 
 Use these command and argument fields in your MCP client. For clients that use `mcpServers` JSON, add this server to the configuration file:
@@ -239,7 +239,7 @@ Use these command and argument fields in your MCP client. For clients that use `
         "run", "--rm", "-i",
         "--mount", "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled",
         "--mount", "type=bind,source=/absolute/cases,target=/home/mulder/.mulder/cases",
-        "ghcr.io/calebevans/mulder:1.6.5",
+        "ghcr.io/calebevans/mulder:1.6.6",
         "mulder", "serve"
       ]
     }
@@ -251,7 +251,7 @@ Replace the evidence and case paths within their respective mount strings. Keep 
 
 #### Native launcher
 
-With Python 3.11 or newer, install the base package using `pipx install mulder-dfir==1.6.5`. Alternatively, run `uvx --from mulder-dfir==1.6.5 mulder serve` with uv installed. Choose a writable case directory with `MULDER_DB_DIR` or `serve --db-dir`. Keep the case and evidence directories separate and non-overlapping. For example, configure the native launcher in your client as follows:
+With Python 3.11 or newer, install the base package using `pipx install mulder-dfir==1.6.6`. Alternatively, run `uvx --from mulder-dfir==1.6.6 mulder serve` with uv installed. Choose a writable case directory with `MULDER_DB_DIR` or `serve --db-dir`. Keep the case and evidence directories separate and non-overlapping. For example, configure the native launcher in your client as follows:
 
 ```json
 {
@@ -293,7 +293,7 @@ If a repeat scan returns `case_exists`, open the existing case or use a fresh ca
 
 #### MCP-only image
 
-The lean `ghcr.io/calebevans/mulder-mcp:1.6.5` image defaults to stdio. Its Docker launcher uses the same `--rm -i` and [bind mounts](#volume-mounts) as the Registry launch and the full-image examples above, with read-only evidence and nested evidence mounts excluded. The default launch ends at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`.
+The lean `ghcr.io/calebevans/mulder-mcp:1.6.6` image defaults to stdio. Its Docker launcher uses the same `--rm -i` and [bind mounts](#volume-mounts) as the Registry launch and the full-image examples above, with read-only evidence and nested evidence mounts excluded. The default launch ends at the image reference. To override its defaults, pass `serve` and its options after the image. Its process runs as UID/GID 1000:1000. Prepare a dedicated host case directory that identity can write and traverse, including any existing case files and SQLite sidecars. On a Linux Docker host with ordinary UID mapping, for a new directory use `sudo install -d -m 0700 -o 1000 -g 1000 /absolute/cases`. Mount it at `/home/mulder/.mulder/cases` and mount evidence read-only at `/evidence`.
 
 #### Client permissions
 
@@ -304,7 +304,7 @@ Connect trusted clients. Standalone Mulder exposes its registered tools, which c
 The pre-built container image includes all forensic tools, dependencies, and the Mulder server:
 
 ```bash
-docker pull ghcr.io/calebevans/mulder:1.6.5
+docker pull ghcr.io/calebevans/mulder:1.6.6
 ```
 
 ## Running a Container
@@ -338,7 +338,7 @@ docker run --rm -i \
   --mount "type=bind,source=/absolute/evidence,target=/evidence,readonly,bind-recursive=disabled" \
   --mount "type=bind,source=$HOME/mulder-cases,target=/home/mulder/.mulder/cases" \
   -e ANTHROPIC_API_KEY \
-  ghcr.io/calebevans/mulder:1.6.5 mulder investigate /evidence my-case-id
+  ghcr.io/calebevans/mulder:1.6.6 mulder investigate /evidence my-case-id
 ```
 
 ### Using Google Cloud Vertex AI
@@ -354,7 +354,7 @@ docker run --rm -i \
   -e ANTHROPIC_VERTEX_PROJECT_ID=your-gcp-project-id \
   -e GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcloud-creds.json \
   -v ~/.config/gcloud/application_default_credentials.json:/tmp/gcloud-creds.json:ro \
-  ghcr.io/calebevans/mulder:1.6.5 mulder investigate /evidence my-case-id \
+  ghcr.io/calebevans/mulder:1.6.6 mulder investigate /evidence my-case-id \
     --model claude-opus-4-6 --executor-model claude-haiku-4-5
 ```
 
@@ -382,7 +382,7 @@ docker run --rm -i \
   -e AWS_ACCESS_KEY_ID \
   -e AWS_SECRET_ACCESS_KEY \
   -e AWS_SESSION_TOKEN \
-  ghcr.io/calebevans/mulder:1.6.5 mulder investigate /evidence my-case-id \
+  ghcr.io/calebevans/mulder:1.6.6 mulder investigate /evidence my-case-id \
     --model us.anthropic.claude-opus-4-6-v1 --executor-model us.anthropic.claude-haiku-4-5-20251001-v1:0
 ```
 
