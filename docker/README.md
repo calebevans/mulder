@@ -2,7 +2,7 @@
 
 The default `runtime` target installs the public package in editable mode at
 `/app` and starts `mulder investigate`. The `mcp-runtime` target installs a
-wheel staged by `packaging/mcp-image/stage.py` and starts `mulder serve` as
+wheel staged by `docker/mcp-image/stage.py` and starts `mulder serve` as
 UID/GID 1000. Both come from the same native forensic runtime.
 
 Use uv 0.12.7 to regenerate the hash-pinned production requirements after
