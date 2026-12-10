@@ -782,13 +782,13 @@ RUN --mount=type=bind,source=docker/build-requirements.txt,target=/tmp/build.txt
 FROM build-backend AS mcp-wheel
 RUN --network=none \
     --mount=type=bind,source=src,target=/checkout/src \
-    --mount=type=bind,source=packaging/mcp-image,target=/checkout/packaging/mcp-image \
+    --mount=type=bind,source=docker/mcp-image,target=/checkout/docker/mcp-image \
     --mount=type=bind,source=pyproject.toml,target=/checkout/pyproject.toml \
     --mount=type=bind,source=LICENSE,target=/checkout/LICENSE \
-    python3 /checkout/packaging/mcp-image/stage.py /checkout /build/mcp-image \
+    python3 /checkout/docker/mcp-image/stage.py /checkout /build/mcp-image \
     && uv build --wheel --offline --no-build-isolation --python /usr/bin/python3.12 \
         --out-dir /dist /build/mcp-image \
-    && python3 /checkout/packaging/mcp-image/stage.py /checkout /build/mcp-image \
+    && python3 /checkout/docker/mcp-image/stage.py /checkout /build/mcp-image \
         --verify-wheel /dist/*.whl
 
 FROM application-dependencies AS mcp-runtime
