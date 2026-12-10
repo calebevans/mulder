@@ -14,100 +14,27 @@ The MCP server (`mulder serve`) uses [`MCPServer`](https://github.com/modelconte
 
 ### Tool Categories
 
-```mermaid
-flowchart LR
-    subgraph caseTools [Case Management]
-        scanEvidence["scan_evidence"]
-        openCase["open_case"]
-        listCases["list_cases"]
-        extractArchive["extract_archive"]
-    end
-
-    subgraph extractionTools [Extraction Tools]
-        runVolatility["run_volatility\nrun_volatility_batch"]
-        runFls["run_fls / run_mmls\nrun_fsstat / mactime"]
-        runPlaso["run_plaso"]
-        runEvtx["run_evtx_parser\nindex_evtx_file"]
-        runRegistry["run_registry_parser\nrun_regripper"]
-        runPcap["run_pcap_analysis\nrun_zeek_analysis\nrun_suricata\nanalyze_disk_pcaps"]
-        runBulk["run_bulk_extractor"]
-        runYara["yara_scan_files\nyara_scan_memory"]
-        runCarving["run_foremost\nrun_scalpel\nrun_photorec"]
-        runAppFiles["index_app_files"]
-        runMisc["run_clamav / run_exiftool\nrun_strings / run_radare2"]
-    end
-
-    subgraph binaryTools [Binary Analysis]
-        runBinary["triage_binary\nrun_capa\nrun_floss\nrun_detect_it_easy"]
-    end
-
-    subgraph docTools [Document and Email Forensics]
-        runDocs["analyze_office_document\nanalyze_pdf\nparse_pst"]
-    end
-
-    subgraph logTools [Log and SIEM Analysis]
-        runLogs["run_chainsaw\nrun_zircolite"]
-    end
-
-    subgraph mobileTools [Mobile Forensics]
-        runMobile["run_aleapp\nrun_ileapp\nrun_mvt_android\nrun_mvt_ios"]
-    end
-
-    subgraph enrichTools [Enrichment and Quality]
-        runEnrich["enrich_iocs\naudit_evidence_coverage\naudit_tool_coverage\ndeduplicate_findings"]
-    end
-
-    subgraph compositeTools [Composite Analysis]
-        findPersistence["find_persistence_mechanisms"]
-        findLateral["find_lateral_movement_indicators"]
-        findExfil["find_data_exfiltration_indicators"]
-        findExecution["find_execution_evidence"]
-        findEvasion["find_defense_evasion"]
-        findProc["find_suspicious_processes"]
-        correlate["correlate_across_sources"]
-        reconstruct["reconstruct_execution_chains"]
-    end
-
-    subgraph queryTools [Query and Search]
-        search["search (FTS5)"]
-        getTimeline["get_timeline"]
-        getRawOutput["get_raw_output"]
-        listSources["list_sources"]
-        getSourceStats["get_source_stats"]
-        logTables["list_log_tables\nlog_top / log_histogram\nlog_rows"]
-    end
-
-    subgraph findingsTools [Findings and Reporting]
-        submitFinding["submit_finding"]
-        submitNarrative["submit_narrative"]
-        finalizeReport["finalize_report"]
-        checkReadiness["check_finalize_readiness"]
-        resolveQuestion["resolve_question"]
-        auditCoverage["audit_evidence_coverage\naudit_tool_coverage"]
-    end
-```
+See the [MCP tool manifest](tool-manifest.md) for tools grouped by purpose, their arguments, and the roles that can call them.
 
 ### Resource Throttling
 
 Synchronous tool calls pass through an async resource gate before execution (via `_wrap_sync_tool`). Async tools such as `run_parallel` and `enrich_iocs` bypass this wrapper and manage their own concurrency.
 
 ```mermaid
-flowchart LR
-    request["MCP Request"] --> asyncWrapper["Async Wrapper\n(_wrap_sync_tool)"]
-    asyncWrapper --> exempt{"unthrottled\ntool?"}
-    exempt -->|"Yes"| plainThread["Worker Thread\n(default limiter)"]
-    plainThread --> syncTool
-    exempt -->|"No"| resourceCheck{"Memory/CPU\nunder limit?"}
-    resourceCheck -->|"No"| wait["anyio.sleep\n(5s intervals)"]
-    wait --> resourceCheck
-    resourceCheck -->|"Yes"| threadPool["Worker Thread\n(CapacityLimiter)"]
-    threadPool --> syncTool["Sync Tool Function"]
-    syncTool --> result["Return Result"]
+flowchart TD
+    accTitle: Resource limits for synchronous tools
+    accDescr: Exempt calls use the default thread limiter. Other calls wait for resource pressure to ease and for a worker slot.
+    request["Synchronous tool call"] --> exempt{"Exempt from throttling?"}
+    exempt -->|Yes| ordinary["Use the default thread limiter"]
+    exempt -->|No| pressure["Wait for available CPU and memory"]
+    pressure --> slot["Acquire a Mulder worker slot"]
+    ordinary --> run["Run the tool"]
+    slot --> run
 ```
 
 The `CapacityLimiter` bounds concurrent tool execution to the `--workers` count (default 8). The `--mem-limit` and `--cpu-limit` flags set thresholds (default 90%) above which tools wait before proceeding.
 
-Cheap control and query tools are exempt from both the gate and the `CapacityLimiter`, declared with `@tool_access(..., unthrottled=True)` on the tool itself (`tool_access.UNTHROTTLED`). These are the job-control tools (`start_extraction_batch`, `check_extraction_status`, `get_completed_results`, `wait`, `wait_all`), which only enqueue or poll in-memory job state and are the executor's only way to learn that background work finished, plus small DB reads (`open_case`, `list_cases`, `list_sources`, `get_source_stats`, `get_findings`, `get_investigation_summary`, `check_finalize_readiness`). Without the exemption a fully loaded host held the executor's `wait` behind the very jobs it was waiting on, and each blocked `wait` also pinned a `--workers` slot for its whole poll loop. Background jobs still gate themselves in the `JobStore` worker thread (`wait_for_resources`), so exempting `start_extraction_batch` does not let heavy work start under pressure. Tools that run external binaries or scan indexed text (`search`, `get_raw_output`, every `run_*` / parser / carver / YARA tool) stay gated.
+Cheap control and query tools are exempt from both the gate and the `CapacityLimiter`, declared with `@tool_access(..., unthrottled=True)` on the tool itself (`tool_access.UNTHROTTLED`). These are the job-control tools (`start_extraction_batch`, `check_extraction_status`, `get_completed_results`, `wait`, `wait_all`), which submit batches or read their status and results, using the case database when a case is open, plus small DB reads (`open_case`, `list_cases`, `list_sources`, `get_source_stats`, `get_findings`, `get_investigation_summary`, `check_finalize_readiness`). Without the exemption a fully loaded host held the executor's `wait` behind the very jobs it was waiting on, and each blocked `wait` also pinned a `--workers` slot for its whole poll loop. Background jobs still gate themselves in the `JobStore` worker thread (`wait_for_resources`), so exempting `start_extraction_batch` does not let heavy work start under pressure. Tools that run external binaries or scan indexed text (`search`, `get_raw_output`, every `run_*` / parser / carver / YARA tool) stay gated.
 
 ## Orchestration Pipeline
 
@@ -117,54 +44,17 @@ If a `MULDER.md` file exists in the evidence directory, its contents are loaded 
 
 ```mermaid
 flowchart TD
-    start["mulder investigate /evidence &lt;case_id&gt;"] --> catalog
-    catalog["Phase 1: Catalog\n(Planner model, single agent)"]
-    catalog --> catalogGate{"Catalog Gate\nCase created?"}
-    catalogGate -->|"Pass"| identifySystems["Identify Systems\nfrom Catalog Output"]
-    catalogGate -->|"Fail"| retryC["Retry (gap-specific prompt)"]
-    retryC --> catalog
-
-    identifySystems --> extraction
-
-    subgraph extraction [Phase 2: Extraction - per system]
-        ep["Planner\n(decides tools,\nwrites the questions)"]
-        ee["Executor\n(calls tools)"]
-        ea["Analyst\n(one session per question,\nthen a consolidation session)"]
-        ep --> ee --> ea
-        ea -->|"follow-up"| ep
-    end
-
-    extraction --> extractionGate{"Extraction Gate\nSources indexed?"}
-    extractionGate -->|"Pass"| crossSystem
-    extractionGate -->|"Fail"| retryE["Retry phase"]
-    retryE --> extraction
-
-    subgraph crossSystem [Phase 3: Cross-System Analysis + TI Enrichment]
-        cp["Planner"] --> ce["Executor"] --> ca["Analyst"]
-        ca -->|"follow-up"| cp
-    end
-
-    crossSystem --> crossGate{"Cross-System Gate\nFindings + MITRE?"}
-    crossGate -->|"Pass"| altNarrative
-    crossGate -->|"Fail"| retryCS["Retry phase"]
-    retryCS --> crossSystem
-
-    subgraph altNarrative [Phase 4: Alternative Narrative + Audit]
-        np["Planner"] --> ne["Executor"] --> na["Analyst"]
-        na -->|"follow-up"| np
-    end
-
-    altNarrative --> narrativeGate{"Narrative Gate\nAll finalize gates pass?"}
-    narrativeGate -->|"Pass"| report
-    narrativeGate -->|"Fail"| retryN["Retry phase"]
-    retryN --> altNarrative
-
-    report["Phase 5: Report\n(Analyst model, single agent)"]
-    report --> reportGate{"Report Gate\nfinalize_report called?"}
-    reportGate -->|"Pass"| done["Investigation Complete"]
-    reportGate -->|"Fail"| retryR["Retry (gap-specific prompt)"]
-    retryR --> report
+    accTitle: Five phases of a two-system investigation
+    accDescr: Catalog identifies two systems. Mulder can process both systems at once. After per-system extraction and analysis, it correlates the results, reviews alternative explanations, audits the evidence and produces a report.
+    catalog["1. Catalog the evidence"] --> first["2. Extract and analyze system A"]
+    catalog --> second["2. Extract and analyze system B"]
+    first --> cross["3. Cross-system analysis and enrichment"]
+    second --> cross
+    cross --> narrative["4. Alternative narrative and audit"]
+    narrative --> report["5. Report"]
 ```
+
+The `mulder investigate --workers` setting limits how many systems can undergo extraction at once. For each system, Mulder waits for submitted batches to finish before the analyst reviews the results by question. The [phase gates](#phase-gates) below describe how the orchestrator handles gaps.
 
 The Alternative Narrative phase (Phase 4) combines counter-analysis with audit responsibilities (evidence coverage, tool coverage, deduplication); its analyst owns the audit tools. Its gate checks finalize readiness before proceeding to the report phase. When a split phase's planner produces no plan, the executor is skipped and the analyst still runs on the results already indexed, so the audits and finding review happen and the gate decides (extraction re-plans instead, since nothing is indexed yet). As a fallback, the report role can also call `audit_evidence_coverage` and `audit_tool_coverage` itself when `check_finalize_readiness` reports them missing, so the `audit_tools_called` gate never strands the report phase (issue #217).
 
@@ -317,29 +207,10 @@ Extraction, cross-system, and narrative gates read the database directly.
 The catalog gate validates the final JSON's structure and checks disk-image
 coverage. If there are fewer systems than images, it re-prompts once, then passes
 with an advisory: several disks or image formats can belong to one host.
-Ambiguous `.img` memory dumps are excluded from this count. The report gate checks
-the recorded tool names. Gate validation does not require an LLM utility query.
-The questions gate is the one gate on a plan rather than on a finished phase; it
-is described under the diagram.
+Ambiguous `.img` memory dumps are excluded from this count. Gate validation does not require an LLM utility query.
+For an extraction plan with tasks, the questions gate checks for a usable investigation question before the executor starts.
 
-```mermaid
-flowchart LR
-    subgraph gates [Quality Gates]
-        catalogGate["Catalog Gate"]
-        questionsGate["Questions Gate"]
-        extractionGate["Extraction Gate"]
-        crossSystemGate["Cross-System Gate"]
-        narrativeGate["Narrative Gate"]
-        reportGate["Report Gate"]
-    end
-
-    catalogGate --- catalogChecks["Structured JSON output\nwith case_id, evidence_root, systems[]"]
-    questionsGate --- questionsChecks["Extraction plan with tasks has\nat least one usable investigation question"]
-    extractionGate --- extractionChecks["Sources indexed > 0\n(consecutive failure tracking)"]
-    crossSystemGate --- crossChecks["Findings submitted > 0\nMITRE mappings present"]
-    narrativeGate --- narrativeChecks["All finalize_report gates pass\n(except narrative, deferred to report)"]
-    reportGate --- reportChecks["finalize_report called successfully"]
-```
+The extraction gate checks for indexed sources. The cross-system gate checks findings and ATT&CK mappings, with an alternative for [cases with no evidence of an incident](#investigation-questions-and-the-no-incident-outcome). The report gate verifies that a successful finalization matches the current run, case revision and report artifacts.
 
 The narrative gate mirrors `check_finalize_readiness`: `minimum_findings`, `timestamp_coverage`, and `audit_tools_called` block; `narrative_submitted` is deferred to the report phase. `evidence_citation_coverage` is measured over *distinct evidence-bearing source names* (rows repeat per device and per registry query, and bookkeeping sources such as `*.stats`, `*.manifest`, `registry.query.*`, `bulk.bulk_extractor`, `bulk.duplicates`, `composite.correlation`, and `enrichment.iocs` are excluded). It blocks only when fewer than 3 distinct sources are cited; below 25% it passes with `advisory: true` and the figure in its detail, which the orchestrator logs as a warning. An advisory result never refuses `finalize_report`, never triggers a retry, and never sets the exit code (issue #221).
 
@@ -439,134 +310,16 @@ All composite analysis tools (`find_persistence_mechanisms`, `correlate_across_s
 
 Each investigation case uses a dedicated SQLite database with WAL mode for concurrent reads and a serialized write queue for thread safety.
 
+The diagram follows indexed evidence from its source to a search hit or bookmark. The FTS5 index uses the window ID as its row ID.
+
 ```mermaid
 erDiagram
-    caseMetadata {
-        text case_id PK
-        text ingested_at
-        text evidence_root
-        text extractor_versions
-        text narrative
-    }
-
-    sources {
-        int source_id PK
-        text case_id FK
-        text source_name
-        text source_path
-        text source_hash
-        text extractor
-        int line_count
-        text ingested_at
-        text windows_hash
-    }
-
-    windows {
-        int window_id PK
-        int source_id FK
-        int line_start
-        int line_end
-        text event_time
-        text raw_text
-    }
-
-    windowsFts {
-        text raw_text
-    }
-
-    findings {
-        text finding_id PK
-        text case_id
-        text title
-        text description
-        text severity
-        text confidence
-        text evidence_refs
-        text sources
-        text mitre_attack_ids
-        text event_time_start
-        text event_time_end
-        text submitted_at
-    }
-
-    evidenceRegistry {
-        int id PK
-        text file_path
-        text sha256
-        int size_bytes
-        text registered_at
-    }
-
-    bookmarks {
-        int id PK
-        int window_id FK
-        text source_name
-        text note
-        text created_at
-    }
-
-    progress {
-        int id PK
-        text system_name
-        text tools_completed
-        text questions_addressed
-        text notes
-        text recorded_at
-    }
-
-    kvStore {
-        text key PK
-        text value
-        text updated_at
-    }
-
-    logEvents {
-        int event_id PK
-        text log_table
-        int source_id FK
-        int line
-        text event_time
-        text actor
-        text src_ip
-        text action
-        text target
-        text status
-        text user_agent
-        text session_id
-        int bytes
-        text extra
-    }
-
-    logTables {
-        int source_id PK
-        text log_table PK
-        int complete
-        int nested
-        int row_count
-        int rows_no_time
-        int rows_unparsed
-        text first_time
-        text last_time
-        text field_counts
-    }
-
-    investigationQuestions {
-        text question_id PK
-        text phase
-        text system
-        text question
-        text resolution
-        text finding_ids
-        text reason
-        text recorded_at
-    }
-
-    caseMetadata ||--o{ sources : "has"
-    sources ||--o{ windows : "contains"
-    windows ||--|| windowsFts : "indexed by"
-    windows ||--o{ bookmarks : "flagged by"
-    sources ||--o{ logEvents : "also loaded as"
-    sources ||--o{ logTables : "ingest record"
+    accTitle: Indexed evidence in a case
+    accDescr: A case has sources. Each source contains text windows that can be found through the full-text index or saved as bookmarks.
+    case_metadata ||--o{ sources : contains
+    sources ||--o{ windows : contains
+    windows ||--|| windows_fts : "indexed by"
+    windows ||--o{ bookmarks : "referenced by"
 ```
 
 ### Key Tables
@@ -712,43 +465,7 @@ User hives are parsed with targeted RegRipper plugins (userassist, recentdocs, t
 
 ## Docker Deployment Architecture
 
-```mermaid
-flowchart TB
-    subgraph host [Host System]
-        evidenceDir["/path/to/evidence"]
-        casesDir["~/mulder-cases"]
-        creds["API credentials"]
-    end
-
-    subgraph container [Container (ubuntu:22.04)]
-        subgraph runtime [Runtime Layer]
-            entrypoint["entrypoint.sh\n(credential setup, permission fixups)"]
-            mulderUser["mulder user (non-root)"]
-        end
-
-        subgraph app [Application Layer]
-            mulderCLI["mulder CLI"]
-            orchestrator2["Orchestrator"]
-            agentSDK2["Agent SDK (Session Runtime)"]
-            mcpServer2["MCP Server (MCPServer)"]
-        end
-
-        subgraph tools [Forensic Tools Layer]
-            python312["Python 3.12"]
-            node22["Node.js 22"]
-            forensicBins["vol3, fls, plaso, hayabusa,\nyara, bulk_extractor, EZ tools,\nradare2, clamav, mvt, ..."]
-            symbolTables["Volatility symbols\n(Windows + Linux)"]
-            yaraRules["YARA rules\n(signature-base)"]
-            attackData["MITRE ATT&CK STIX data"]
-        end
-    end
-
-    evidenceDir -->|":ro mount"| mulderCLI
-    casesDir -->|"mount"| mcpServer2
-    creds -->|"env vars"| entrypoint
-    entrypoint --> mulderUser
-    mulderUser --> mulderCLI
-```
+The full `mulder` image runs the investigation orchestrator and can also serve MCP. The lean `mulder-mcp` image starts the stdio MCP server directly. Both use the same native forensic tools. Mount evidence read-only and use a separate writable case directory so the database survives a container restart. See the [Docker volume mounts](usage-guide.md#volume-mounts).
 
 For disk operations that mount filesystems, the container needs FUSE access for `ewfmount`, `guestmount`, and the `xmount` + `ntfs-3g`/`fuse2fs` stack used by `mount_disk_image()`. See [Docker options for FUSE](usage-guide.md#fuse-for-disk-operations). These user-space mounts run as the unprivileged `mulder` user and need no loop devices.
 
