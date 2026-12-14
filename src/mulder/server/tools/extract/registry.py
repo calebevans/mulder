@@ -244,18 +244,13 @@ def _discover_hives_via_tsk(
 
     hives: list[tuple[Path, str]] = []
     extract_dir: str | None = None
-    for _rel, fpath in extracted:
+    for rel, fpath in extracted:
         if extract_dir is None:
             extract_dir = str(fpath.parent)
-        name_lower = fpath.name.lower()
-        if name_lower not in _HIVE_NAMES:
-            for h in _HIVE_NAMES:
-                if h in fpath.name.lower():
-                    name_lower = h
-                    break
-            else:
-                continue
-        hives.append((fpath, name_lower))
+        # fpath is named after the whole path, which contains "System32".
+        name_lower = rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name_lower in _HIVE_NAMES:
+            hives.append((fpath, name_lower))
 
     return hives, extract_dir
 

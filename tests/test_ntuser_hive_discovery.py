@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from mulder.server.tools.extract.registry import (
     _NTUSER_PLUGINS,
     _USRCLASS_PLUGINS,
+    _discover_hives_via_tsk,
     _discover_user_hives_via_tsk,
     _extract_username,
     _parse_all_user_hives,
@@ -59,6 +60,56 @@ class TestExtractUsername:
         """Deeply nested user profile path still extracts username."""
         result = _extract_username("Users/testuser/AppData/Roaming/something/NTUSER.DAT")
         assert result == "testuser"
+
+
+class TestDiscoverHivesViaTsk:
+    """Tests for _discover_hives_via_tsk."""
+
+    @staticmethod
+    def _discover(paths: list[str]) -> dict[str, str]:
+        """Map each path kept as a hive to the name it was given."""
+        # The same file names as _tsk_extract_files gives.
+        extracted = [
+            (p, Path("/tmp/extract") / p.replace("/", "_").replace("\\", "_")) for p in paths
+        ]
+        by_file = {fpath: rel for rel, fpath in extracted}
+        with patch(
+            "mulder.server.tools.extract.registry._tsk_extract_files", return_value=extracted
+        ):
+            hives, extract_dir = _discover_hives_via_tsk("/images/win10.dd")
+        assert extract_dir == str(Path("/tmp/extract"))
+        return {by_file[fpath]: name for fpath, name in hives}
+
+    def test_each_hive_keeps_its_own_name(self) -> None:
+        """No hive is named after the System32 directory it was in."""
+        config = "Windows/System32/config"
+        assert self._discover(
+            [f"{config}/{h}" for h in ("DEFAULT", "SAM", "SECURITY", "SOFTWARE", "SYSTEM")]
+        ) == {
+            f"{config}/DEFAULT": "default",
+            f"{config}/SAM": "sam",
+            f"{config}/SECURITY": "security",
+            f"{config}/SOFTWARE": "software",
+            f"{config}/SYSTEM": "system",
+        }
+
+    def test_xp_hive_names(self) -> None:
+        """XP keeps its hive names in lower case."""
+        assert self._discover(["WINDOWS/system32/config/software"]) == {
+            "WINDOWS/system32/config/software": "software"
+        }
+
+    def test_backslash_path(self) -> None:
+        """A backslash separates directories, as it does in _tsk_extract_files."""
+        path = "Windows\\System32\\config\\SOFTWARE"
+        assert self._discover([path]) == {path: "software"}
+
+    def test_files_next_to_a_hive_are_not_hives(self) -> None:
+        """Transaction logs and the system profile match the patterns too."""
+        config = "Windows/System32/config"
+        assert self._discover(
+            [f"{config}/SYSTEM", f"{config}/SYSTEM.LOG1", f"{config}/systemprofile/NTUSER.DAT"]
+        ) == {f"{config}/SYSTEM": "system"}
 
 
 class TestDiscoverUserHivesViaTsk:
