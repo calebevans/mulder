@@ -8,6 +8,7 @@ parse the extracted content.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
@@ -1348,7 +1349,9 @@ def _discover_autoruns_csvs(evidence_path: str) -> list[Path]:
     meta = ctx.db.get_case_metadata()
     if meta and meta.evidence_root:
         search_roots.append(Path(meta.evidence_root))
-    search_roots.append(case_extract_dir(get_cfg().db_dir, ctx.case_id))
+    # "." and ".." have no extraction directory of their own.
+    with contextlib.suppress(ValueError):
+        search_roots.append(case_extract_dir(get_cfg().db_dir, ctx.case_id))
 
     if evidence_path:
         ep = Path(evidence_path)

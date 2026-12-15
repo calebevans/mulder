@@ -52,3 +52,24 @@ def test_a_csv_extracted_for_this_case_is_read(tmp_path: Path, case: CaseDB) -> 
 
     assert parse_autoruns()["status"] == "success"
     assert [s.source_path for s in case.get_sources()] == [str(own)]
+
+
+@pytest.mark.parametrize("case_id", [".", ".."])
+def test_a_case_without_an_extraction_directory_still_reads_its_evidence(
+    tmp_path: Path, tmp_audit_log: AuditLog, monkeypatch: pytest.MonkeyPatch, case_id: str
+) -> None:
+    db_dir = tmp_path / "cases"
+    db_dir.mkdir()
+    own = autoruns_csv(tmp_path / "evidence/autorunsc.csv", "backup")
+    autoruns_csv(db_dir / "extracted/hostA.zip/autorunsc.csv", "updater")
+    db = CaseDB.create(case_id=case_id, evidence_root=str(own.parent), db_dir=db_dir)
+    try:
+        ctx = app.ServerContext(
+            case_id=case_id, db=db, correlator=MagicMock(), audit=tmp_audit_log
+        )
+        monkeypatch.setattr(app, "_ctx", ctx)
+
+        assert parse_autoruns()["status"] == "success"
+        assert [s.source_path for s in db.get_sources()] == [str(own)]
+    finally:
+        db.close()
