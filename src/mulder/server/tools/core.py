@@ -638,36 +638,35 @@ def extract_mft_timeline(t_start: str, t_end: str) -> dict[str, object]:
 @mcp.tool()
 @tool_access(Role.EXTRACT_ANALYST | Role.CROSS_EXECUTOR | Role.CROSS_ANALYST)
 def parse_prefetch() -> dict[str, object]:
-    """Return all parsed Windows Prefetch data.
+    """Return parsed Windows Prefetch data.
 
-    Prefetch files are small, so the full output is returned without
-    reduction.  Shows which executables were recently run and how
-    many times.  Read-only.
+    Shows which executables were recently run and how many times.
+    Read-only.
     """
     ctx = get_ctx()
     tc_id = make_tool_call_id()
     t0 = time.monotonic()
 
-    windows = ctx.db.get_windows_by_source("prefetch.all")
+    windows = ctx.db.get_windows_by_source(_sn.SRC_EZ_PREFETCH)
     elapsed = (time.monotonic() - t0) * 1000
-    return windowed_response(tc_id, windows, "prefetch.all", "parse_prefetch", {}, elapsed)
+    return windowed_response(tc_id, windows, _sn.SRC_EZ_PREFETCH, "parse_prefetch", {}, elapsed)
 
 
 @mcp.tool()
 @tool_access(Role.EXTRACT_ANALYST | Role.CROSS_EXECUTOR | Role.CROSS_ANALYST)
 def get_amcache() -> dict[str, object]:
-    """Return parsed AmCache / registry system hive data.
+    """Return parsed AmCache data.
 
     Shows application execution history from the Windows registry.
-    This is a small artifact returned in full.  Read-only.
+    Read-only.
     """
     ctx = get_ctx()
     tc_id = make_tool_call_id()
     t0 = time.monotonic()
 
-    windows = ctx.db.get_windows_by_source("registry.system")
+    windows = ctx.db.get_windows_by_source(_sn.SRC_EZ_AMCACHE)
     elapsed = (time.monotonic() - t0) * 1000
-    return windowed_response(tc_id, windows, "registry.system", "get_amcache", {}, elapsed)
+    return windowed_response(tc_id, windows, _sn.SRC_EZ_AMCACHE, "get_amcache", {}, elapsed)
 
 
 @mcp.tool()
