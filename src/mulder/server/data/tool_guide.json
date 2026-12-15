@@ -322,7 +322,7 @@
     },
     {
       "tool": "get_amcache",
-      "description": "Return parsed AmCache and registry system hive data",
+      "description": "Return parsed AmCache data",
       "input": "Requires run_amcache_parser to have completed",
       "related": ["run_amcache_parser", "analyze_execution_timeline"]
     },

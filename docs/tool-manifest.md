@@ -2653,21 +2653,21 @@ Extract the Plaso super-timeline for a time range.
 
 ### parse_prefetch
 
-Return all parsed Windows Prefetch data.
+Return parsed Windows Prefetch data.
 
 *No parameters.*
 
-**Returns:** windowed response from `prefetch.all`
+**Returns:** windowed response from `ez.prefetch`
 
 **Roles:** `EXTRACT_ANALYST` `CROSS_EXECUTOR` `CROSS_ANALYST`
 
 ### get_amcache
 
-Return parsed AmCache / registry system hive data.
+Return parsed AmCache data.
 
 *No parameters.*
 
-**Returns:** windowed response from `registry.system`
+**Returns:** windowed response from `ez.amcache`
 
 **Roles:** `EXTRACT_ANALYST` `CROSS_EXECUTOR` `CROSS_ANALYST`
 
