@@ -464,7 +464,7 @@ def extract_file_by_inode(
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
             tool_name="extract_file_by_inode",
-            params={"inode": inode},
+            params=params,
             output_hash=hash_output({"error": error_msg}),
             duration_ms=elapsed,
             status="error",
@@ -503,7 +503,7 @@ def extract_file_by_inode(
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
             tool_name="extract_file_by_inode",
-            params={"inode": inode},
+            params=params,
             output_hash=hash_output({"error": error_msg}),
             duration_ms=elapsed,
             status="error",
@@ -525,7 +525,7 @@ def extract_file_by_inode(
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
             tool_name="extract_file_by_inode",
-            params={"inode": inode},
+            params=params,
             output_hash=hash_output({"error": error_msg}),
             duration_ms=elapsed,
             status="error",
@@ -566,7 +566,7 @@ def extract_file_by_inode(
     ctx.audit.log_tool_call(
         tool_call_id=tc_id,
         tool_name="extract_file_by_inode",
-        params={"inode": inode},
+        params=params,
         output_hash=hash_output(results),
         duration_ms=elapsed,
     )
@@ -629,7 +629,7 @@ def get_file_metadata(
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
             tool_name="get_file_metadata",
-            params={"inode": inode},
+            params=params,
             output_hash=hash_output({"error": error_msg}),
             duration_ms=elapsed,
             status="error",
@@ -667,7 +667,7 @@ def get_file_metadata(
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
             tool_name="get_file_metadata",
-            params={"inode": inode},
+            params=params,
             output_hash=hash_output({"error": error_msg}),
             duration_ms=elapsed,
             status="error",
@@ -688,7 +688,7 @@ def get_file_metadata(
         ctx.audit.log_tool_call(
             tool_call_id=tc_id,
             tool_name="get_file_metadata",
-            params={"inode": inode},
+            params=params,
             output_hash=hash_output({"error": error_msg}),
             duration_ms=elapsed,
             status="error",
@@ -720,7 +720,7 @@ def get_file_metadata(
     ctx.audit.log_tool_call(
         tool_call_id=tc_id,
         tool_name="get_file_metadata",
-        params={"inode": inode},
+        params=params,
         output_hash=hash_output(results),
         duration_ms=elapsed,
     )
