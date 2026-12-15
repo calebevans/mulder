@@ -8,6 +8,7 @@ parse the extracted content.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
@@ -26,7 +27,7 @@ from typing import Any
 
 from mulder.dirroot import LISTING_EXTRACTOR, dir_root, icat
 from mulder.path_policy import PathPolicyError, resolve_allowed_path
-from mulder.patterns import fls_file_entries, parse_mmls_rows
+from mulder.patterns import case_extract_dir, fls_file_entries, parse_mmls_rows
 from mulder.server.app import get_cfg, get_ctx, managed_case, mcp
 from mulder.server.extract_helpers import extract_and_index
 from mulder.server.helpers import (
@@ -1336,8 +1337,8 @@ _AUTORUNS_KEY_COLUMNS: tuple[str, ...] = (
 def _discover_autoruns_csvs(evidence_path: str) -> list[Path]:
     """Find Autoruns CSV files in the evidence or extracted directories.
 
-    Searches both the evidence root and the case db_dir for files matching
-    common Autoruns export naming patterns.
+    Searches the evidence root and the directory this case's archives are
+    extracted to for files matching common Autoruns export naming patterns.
     """
     import fnmatch as _fnmatch
 
@@ -1348,8 +1349,9 @@ def _discover_autoruns_csvs(evidence_path: str) -> list[Path]:
     meta = ctx.db.get_case_metadata()
     if meta and meta.evidence_root:
         search_roots.append(Path(meta.evidence_root))
-    cfg = get_cfg()
-    search_roots.append(Path(cfg.db_dir))
+    # "." and ".." have no extraction directory of their own.
+    with contextlib.suppress(ValueError):
+        search_roots.append(case_extract_dir(get_cfg().db_dir, ctx.case_id))
 
     if evidence_path:
         ep = Path(evidence_path)
