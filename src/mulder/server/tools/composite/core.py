@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
@@ -108,9 +109,11 @@ _PPID_RE = re.compile(r"(?:^|\t)(\d{1,6})\t(\d{1,6})(?:\t|$)")
 # Caching
 # ---------------------------------------------------------------------------
 
-_sources_cache: list[SourceRow] | None = None
-_sources_cache_case_id: str | None = None
-_sources_lock = threading.Lock()
+# The sources read by the running tool call, with their case.  Each call runs in
+# a context of its own, so concurrent calls do not share them.
+_call_sources: ContextVar[tuple[str | None, list[SourceRow]] | None] = ContextVar(
+    "_call_sources", default=None
+)
 
 # ---------------------------------------------------------------------------
 # Constants used by multiple submodules
@@ -156,16 +159,13 @@ def _strip_source_windows(items: list[Any] | Any) -> None:
 
 
 def _get_cached_sources() -> list[SourceRow]:
-    """Return cached sources for the current case, refreshing if case changed."""
-    global _sources_cache, _sources_cache_case_id
+    """Return the sources of the current case, read once per tool call."""
     ctx = get_ctx()
-    with _sources_lock:
-        if _sources_cache is not None and _sources_cache_case_id == ctx.case_id:
-            return _sources_cache
+    cached = _call_sources.get()
+    if cached is not None and cached[0] == ctx.case_id:
+        return cached[1]
     sources = ctx.db.get_sources()
-    with _sources_lock:
-        _sources_cache = sources
-        _sources_cache_case_id = ctx.case_id
+    _call_sources.set((ctx.case_id, sources))
     return sources
 
 
@@ -485,10 +485,7 @@ def decode_evidence_text(data: bytes) -> str | None:
 
 def _invalidate_sources_cache() -> None:
     """Clear the cached sources list so newly indexed sources are visible."""
-    global _sources_cache, _sources_cache_case_id
-    with _sources_lock:
-        _sources_cache = None
-        _sources_cache_case_id = None
+    _call_sources.set(None)
 
 
 def finalize_composite_result(

@@ -30,6 +30,7 @@ from mulder.server.tools.composite.core import (
     _build_pid_metadata,
     _check_missing_sources,
     _extract_ports,
+    _invalidate_sources_cache,
     _query_source,
     _score_and_sort_results,
     _source_exists,
@@ -386,6 +387,7 @@ def find_suspicious_processes() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     sources = _collect_process_sources(sub_call_ids)

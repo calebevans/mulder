@@ -46,6 +46,7 @@ from mulder.server.tools.composite.core import (
     _check_missing_sources,
     _extract_exe_name,
     _extract_process_name,
+    _invalidate_sources_cache,
     _keyword_sub_query,
     _query_source,
     _source_exists,
@@ -632,6 +633,7 @@ def find_defense_evasion() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
     indicators: list[dict[str, Any]] = []
 
@@ -688,6 +690,7 @@ def reconstruct_execution_chains() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     pstree_wins, tc1 = _query_source(_SRC_PSTREE, "reconstruct_execution_chains")
@@ -773,6 +776,7 @@ def assess_recovery() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     total_deleted = _collect_deleted_files(sub_call_ids)
@@ -827,6 +831,7 @@ def correlate_pcap_with_host(
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     pcap_ips, pcap_ports = _extract_pcap_indicators(

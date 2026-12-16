@@ -26,6 +26,7 @@ from mulder.server.tools.composite.core import (
     _SRC_TSK_FILELIST,
     _check_missing_sources,
     _extract_ports,
+    _invalidate_sources_cache,
     _keyword_sub_query,
     _query_source,
     _source_exists,
@@ -276,6 +277,7 @@ def find_data_exfiltration_indicators() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
     indicators: list[dict[str, Any]] = []
 
@@ -490,6 +492,7 @@ def find_file_staging() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
     indicators: list[dict[str, Any]] = []
 
