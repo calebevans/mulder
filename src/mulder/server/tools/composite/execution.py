@@ -23,6 +23,7 @@ from mulder.server.tools.composite.core import (
     _SRC_PSTREE,
     _check_missing_sources,
     _extract_exe_name,
+    _invalidate_sources_cache,
     _query_source,
     _source_exists,
     finalize_composite_result,
@@ -204,6 +205,7 @@ def find_execution_evidence() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     exe_evidence: dict[str, dict[str, Any]] = {}
@@ -287,6 +289,7 @@ def analyze_execution_timeline() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     exe_data: dict[str, dict[str, Any]] = {}

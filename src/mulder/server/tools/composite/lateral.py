@@ -25,6 +25,7 @@ from mulder.server.tools.composite.core import (
     _SRC_PLASO,
     _check_missing_sources,
     _extract_ports,
+    _invalidate_sources_cache,
     _keyword_sub_query,
     _parse_event_time,
     _query_source,
@@ -317,6 +318,7 @@ def find_lateral_movement_indicators() -> dict[str, object]:
     ctx = get_ctx()
     composite_id = make_tool_call_id()
     t0 = time.monotonic()
+    _invalidate_sources_cache()
     sub_call_ids: list[str] = []
 
     evtx_sec_source = (
