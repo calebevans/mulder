@@ -21,3 +21,5 @@ repos:
           - detect-secrets>=1.5
           - python-evtx>=0.8.1
           - pytest
+          # 2026.12 stubs use Python 3.12 syntax, mypy targets 3.11
+          - rpds-py<2026.12
