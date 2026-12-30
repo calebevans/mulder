@@ -1,4 +1,4 @@
 # Direct versions from the v1.6.2 native image's isolated proxy environment.
-litellm[proxy]==1.114.2
+litellm[proxy]==1.115.1
 pyyaml==6.0.5
-botocore[crt]==1.45.5
+botocore[crt]==1.45.8
